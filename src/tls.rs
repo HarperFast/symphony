@@ -371,7 +371,6 @@ mod tests {
 		}
 	}
 
-	/// The group a client offering `groups` negotiates with a cached config, as both ends see it.
 	async fn negotiated_group(
 		version: &'static rustls::SupportedProtocolVersion,
 		groups: &[&'static dyn SupportedKxGroup],
@@ -452,7 +451,6 @@ mod tests {
 		);
 	}
 
-	/// The server list decides membership only: a client that ranks X25519 first gets it.
 	#[tokio::test]
 	async fn the_client_order_decides_among_shared_groups() {
 		assert_eq!(

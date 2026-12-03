@@ -103,8 +103,7 @@ jobs:
               export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
             fi
             # jemalloc's configure links a test program, which the image's clang cannot do for these
-            # targets on its own: x86_64 musl builds C with gcc, and aarch64 gnu points clang at the
-            # cross GCC toolchain's linker and runtime.
+            # targets on its own.
             if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
               export CC_x86_64_unknown_linux_musl=gcc
             fi
@@ -113,11 +112,11 @@ jobs:
             fi
             npm run build -- --target ${{ matrix.target }}
             strip --strip-unneeded ${{ matrix.artifact }} 2>/dev/null || true
-            # The addon carries its own static AWS-LC: it needs no system libcrypto, and exports no
-            # OpenSSL symbol beside the copy Node links.
+            # The addon carries its own static AWS-LC: it must not need a system libcrypto, nor import or
+            # export an OpenSSL symbol, which would resolve against the copy Node links.
             readelf -d ${{ matrix.artifact }} > linkage.txt
             readelf --dyn-syms --wide ${{ matrix.artifact }} >> linkage.txt
-            if grep -vw UND linkage.txt | grep -E 'NEEDED.*(libcrypto|libssl|aws)| (OPENSSL|EVP|CRYPTO|SSL)_'; then exit 1; fi
+            if grep -E 'NEEDED.*(libcrypto|libssl|libaws)| (OPENSSL|EVP|CRYPTO|SSL)_' linkage.txt; then exit 1; fi
             rm linkage.txt
 
       - name: Upload artifact
@@ -165,7 +164,8 @@ jobs:
       - name: Check the artifacts link no system libcrypto
         run: |
           otool -L symphony.darwin-arm64.node symphony.darwin-x64.node > linkage.txt
-          if grep -iE 'libcrypto|libssl' linkage.txt; then exit 1; fi
+          nm -g symphony.darwin-arm64.node symphony.darwin-x64.node > symbols.txt
+          if grep -iE 'libcrypto|libssl|libaws' linkage.txt || grep -E ' _(OPENSSL|EVP|CRYPTO|SSL)_' symbols.txt; then exit 1; fi
 
       - name: Upload aarch64 artifact
         uses: actions/upload-artifact@v4

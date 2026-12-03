@@ -75,8 +75,8 @@ describe('SymphonyProxy – key exchange groups', () => {
 	const noMlKem = !opensslOffersMlKem() && `OpenSSL ${process.versions.openssl} cannot offer X25519MLKEM768`;
 	const payload = Buffer.from('key-exchange');
 	let proxyPort: number;
-	let echo: Awaited<ReturnType<typeof startEchoServer>>;
-	let proxy: SymphonyProxy;
+	let echo: Awaited<ReturnType<typeof startEchoServer>> | undefined;
+	let proxy: SymphonyProxy | undefined;
 
 	const connect = async (ecdhCurve?: string, maxVersion?: 'TLSv1.2') => {
 		const { echoed, protocol, keyExchange } = await tlsKeyExchange({
@@ -109,8 +109,8 @@ describe('SymphonyProxy – key exchange groups', () => {
 	});
 
 	after(async () => {
-		await proxy.stop();
-		await echo.close();
+		await proxy?.stop();
+		await echo?.close();
 	});
 
 	// The client offers no other group, so completing the handshake means the server negotiated it.

@@ -550,16 +550,13 @@ export function tlsAlpn(opts: {
 	});
 }
 
-/** True when this runtime's OpenSSL can offer X25519MLKEM768 (3.5 and later; Node 22.20+ bundles it). */
+/** OpenSSL 3.5 is the first to offer X25519MLKEM768. */
 export function opensslOffersMlKem(): boolean {
 	const [major, minor] = process.versions.openssl.split('.').map(Number);
 	return major > 3 || (major === 3 && minor >= 5);
 }
 
-/**
- * Round-trip `data` over a verified TLS connection and report the key exchange the client saw.
- * Node 22 reports a hybrid group as `{}`; later versions name it.
- */
+/** Node 22 reports a hybrid key exchange group as `{}`; later versions name it. */
 export function tlsKeyExchange(opts: {
 	port: number;
 	servername: string;
@@ -578,10 +575,15 @@ export function tlsKeyExchange(opts: {
 			{ port, host: '127.0.0.1', servername, ca: caCert, rejectUnauthorized: true, ecdhCurve, maxVersion },
 			() => socket.write(data)
 		);
+		const timer = setTimeout(() => {
+			socket.destroy();
+			reject(new Error('tlsKeyExchange timeout'));
+		}, 5000);
 		const chunks: Buffer[] = [];
 		socket.on('data', (chunk: Buffer) => {
 			chunks.push(chunk);
 			if (Buffer.concat(chunks).length >= data.length) {
+				clearTimeout(timer);
 				resolve({
 					echoed: Buffer.concat(chunks),
 					protocol: socket.getProtocol(),
@@ -590,8 +592,10 @@ export function tlsKeyExchange(opts: {
 				socket.end();
 			}
 		});
-		socket.on('error', reject);
-		setTimeout(() => reject(new Error('tlsKeyExchange timeout')), 5000);
+		socket.on('error', (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
 	});
 }
 

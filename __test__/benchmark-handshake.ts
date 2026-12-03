@@ -38,27 +38,39 @@ const ARMS: Arm[] = [
 
 function option(name: string, fallback: number): number {
 	const at = process.argv.indexOf(`--${name}`);
-	return at === -1 ? fallback : Number(process.argv[at + 1]);
+	const value = at === -1 ? fallback : Number(process.argv[at + 1]);
+	if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} must be a positive integer`);
+	return value;
 }
 
-function handshake(port: number, arm: Arm, session?: Buffer): Promise<{ socket: tls.TLSSocket }> {
+const connectOptions = (port: number, arm: Arm, session?: Buffer): tls.ConnectionOptions => ({
+	port,
+	host: '127.0.0.1',
+	servername: 'localhost',
+	rejectUnauthorized: false,
+	ecdhCurve: arm.ecdhCurve,
+	session,
+});
+
+function handshake(port: number, arm: Arm, session?: Buffer): Promise<tls.TLSSocket> {
 	return new Promise((resolve, reject) => {
-		const socket = tls.connect(
-			{
-				port,
-				host: '127.0.0.1',
-				servername: 'localhost',
-				rejectUnauthorized: false,
-				ecdhCurve: arm.ecdhCurve,
-				session,
-			},
-			() => resolve({ socket })
-		);
+		const socket = tls.connect(connectOptions(port, arm, session), () => resolve(socket));
 		socket.on('error', reject);
 	});
 }
 
-/** A client process: runs `count` handshakes with `concurrency` in flight and reports how many resumed. */
+function seedSession(port: number, arm: Arm): Promise<Buffer> {
+	return new Promise((resolve, reject) => {
+		const socket = tls.connect(connectOptions(port, arm));
+		socket.once('session', (session: Buffer) => {
+			resolve(session);
+			socket.destroy();
+		});
+		socket.once('error', reject);
+		socket.once('close', () => reject(new Error('the connection closed before a session ticket arrived')));
+	});
+}
+
 async function runClient(): Promise<void> {
 	const { port, arm, count, concurrency } = JSON.parse(process.argv[3]) as {
 		port: number;
@@ -66,19 +78,16 @@ async function runClient(): Promise<void> {
 		count: number;
 		concurrency: number;
 	};
-	let session: Buffer | undefined;
-	if (arm.resume) {
-		const { socket } = await handshake(port, arm);
-		session = await new Promise<Buffer>((resolve) => socket.once('session', resolve));
-		socket.destroy();
-	}
+	const session = arm.resume ? await seedSession(port, arm) : undefined;
 	let started = 0;
+	let completed = 0;
 	let resumed = 0;
 	let group = '';
 	const lane = async () => {
 		while (started < count) {
 			started++;
-			const { socket } = await handshake(port, arm, session);
+			const socket = await handshake(port, arm, session);
+			completed++;
 			if (socket.isSessionReused()) resumed++;
 			const info = socket.getEphemeralKeyInfo() as { name?: string } | null;
 			group ||= info?.name ?? 'hybrid (unnamed by this Node)';
@@ -89,7 +98,7 @@ async function runClient(): Promise<void> {
 	process.send!('ready');
 	await go;
 	await Promise.all(Array.from({ length: concurrency }, lane));
-	process.send!({ resumed, group });
+	process.send!({ completed, resumed, group });
 }
 
 /** The proxy process: answers 'cpu' with its process CPU time, which includes every native thread. */
@@ -119,12 +128,17 @@ async function runProxy(): Promise<void> {
 /** A child that exits before answering fails the run instead of leaving it waiting forever. */
 const nextMessage = <T>(child: ChildProcess): Promise<T> =>
 	new Promise((resolve, reject) => {
-		const exited = (code: number | null) => reject(new Error(`child ${child.pid} exited (${code}) before answering`));
-		child.once('exit', exited);
-		child.once('message', (message: T) => {
-			child.off('exit', exited);
+		if (!child.connected) return reject(new Error(`child ${child.pid} exited before answering`));
+		const gone = () => {
+			child.off('message', answered);
+			reject(new Error(`child ${child.pid} exited before answering`));
+		};
+		const answered = (message: T) => {
+			child.off('disconnect', gone);
 			resolve(message);
-		});
+		};
+		child.once('disconnect', gone);
+		child.once('message', answered);
 	});
 
 async function main(): Promise<void> {
@@ -161,7 +175,9 @@ async function main(): Promise<void> {
 			await Promise.all(children.map((child) => nextMessage(child)));
 			const cpuBefore = await cpu();
 			const started = process.hrtime.bigint();
-			const results = children.map((child) => nextMessage<{ resumed: number; group: string }>(child));
+			const results = children.map((child) =>
+				nextMessage<{ completed: number; resumed: number; group: string }>(child)
+			);
 			for (const child of children) child.send('go');
 			const reports = await Promise.all(results);
 			const seconds = Number(process.hrtime.bigint() - started) / 1e9;
@@ -171,11 +187,12 @@ async function main(): Promise<void> {
 		await run(ARMS[0], Math.ceil(perClient / 5));
 		for (const arm of ARMS) {
 			const { seconds, cpuMicros, reports } = await run(arm);
+			const completed = reports.reduce((sum, report) => sum + report.completed, 0);
 			const resumed = reports.reduce((sum, report) => sum + report.resumed, 0);
 			console.log(
-				`${name.padEnd(12)} ${arm.name.padEnd(31)} ${String(Math.round(total / seconds)).padStart(6)} handshakes/s ` +
-					`${(cpuMicros / total).toFixed(0).padStart(5)} µs proxy CPU/handshake  group=${reports[0].group}` +
-					(arm.resume ? `  resumed=${((100 * resumed) / total).toFixed(0)}%` : '')
+				`${name.padEnd(12)} ${arm.name.padEnd(31)} ${String(Math.round(completed / seconds)).padStart(6)} handshakes/s ` +
+					`${(cpuMicros / completed).toFixed(0).padStart(5)} µs proxy CPU/handshake  group=${reports[0].group}` +
+					(arm.resume ? `  resumed=${((100 * resumed) / completed).toFixed(0)}%` : '')
 			);
 		}
 		proxyProcess.send('stop');
