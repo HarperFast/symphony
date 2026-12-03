@@ -127,11 +127,13 @@ client's preference order that is on this list, so a client that prefers X25519M
 (current browsers, Node ≥ 22.20) gets a post-quantum key exchange. That covers key
 exchange on connections Symphony terminates only: authentication uses whatever
 certificates the operator configures, and passthrough routes negotiate with the
-upstream. Symphony does **not** currently expose configuration for minimum protocol
-version, cipher suites, or key-exchange groups, and does **not** report the negotiated
-parameters through its metrics API. The cipher-suite policy is "rustls defaults," which
-are modern and safe but are attested today only by pointing at the rustls version the
-build resolved.
+upstream. mTLS client verification accepts aws-lc-rs's default signature algorithms,
+which add ECDSA P-521, SHA-512 variants and ML-DSA to what `ring` accepted. Symphony
+does **not** currently expose configuration for minimum protocol version, cipher
+suites, or key-exchange groups, and does **not** report the negotiated parameters
+through its metrics API. The cipher-suite policy is "rustls defaults," which are modern
+and safe but are attested today only by pointing at the rustls version the build
+resolved.
 
 **Why this matters for compliance.** **PCI DSS 12.3.3** requires customers to formally
 review, at least annually, the cryptographic cipher suites and protocols in use and

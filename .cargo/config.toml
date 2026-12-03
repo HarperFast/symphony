@@ -3,6 +3,7 @@
 # kernels run 4, 16 or 64 KiB pages and a cross build would detect the builder's, so build for 64 KiB.
 AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
-# Otherwise aws-lc-sys links an AWS-LC it finds on the build host (OPENSSL_DIR, pkg-config), possibly
-# dynamically, and a prebuilt addon then fails to load on hosts without that library.
+# Build AWS-LC from the crate and link it statically, whatever the build host's environment says: a
+# prebuilt addon that links a host's library fails to load on hosts without it.
 AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
+AWS_LC_SYS_STATIC = { value = "1", force = true }

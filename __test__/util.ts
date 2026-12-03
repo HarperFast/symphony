@@ -596,6 +596,10 @@ export function tlsKeyExchange(opts: {
 			clearTimeout(timer);
 			reject(error);
 		});
+		socket.on('close', () => {
+			clearTimeout(timer);
+			reject(new Error(`tlsKeyExchange: closed after ${Buffer.concat(chunks).length} of ${data.length} bytes`));
+		});
 	});
 }
 

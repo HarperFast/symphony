@@ -120,11 +120,17 @@ describe('SymphonyProxy – key exchange groups', () => {
 		assert.ok(group.name === undefined || group.name === 'X25519MLKEM768', JSON.stringify(group));
 	});
 
-	it('negotiates X25519MLKEM768 with a client on its default groups', { skip: noMlKem }, async () => {
-		const { group } = await connect();
+	it('negotiates X25519MLKEM768 with a client that ranks it above classical groups', { skip: noMlKem }, async () => {
+		const { group } = await connect('X25519MLKEM768:X25519:P-256');
 		// Node reports a classical group as ECDH.
 		assert.notEqual(group.type, 'ECDH', JSON.stringify(group));
 		assert.ok(group.name === undefined || group.name === 'X25519MLKEM768', JSON.stringify(group));
+	});
+
+	it('negotiates the classical group a client ranks above X25519MLKEM768', { skip: noMlKem }, async () => {
+		const { group } = await connect('X25519:X25519MLKEM768');
+		assert.equal(group.type, 'ECDH');
+		assert.equal(group.name, 'X25519');
 	});
 
 	for (const [curve, name] of [

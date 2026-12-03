@@ -1509,8 +1509,8 @@ pub(crate) mod tests {
 		)
 	}
 
-	fn default_kx() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
-		rustls::crypto::aws_lc_rs::default_provider().kx_groups
+	fn symphony_kx() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+		crate::tls::crypto_provider().kx_groups.clone()
 	}
 
 	#[tokio::test]
@@ -1524,7 +1524,7 @@ pub(crate) mod tests {
 				.config;
 			for version in [&TLS12, &TLS13] {
 				for offer in offers {
-					let client = client_config(&[version], default_kx(), offer);
+					let client = client_config(&[version], symphony_kx(), offer);
 					let (predicted, negotiated, _) =
 						predict_and_negotiate(server.clone(), client).await;
 					assert_eq!(
@@ -1549,7 +1549,7 @@ pub(crate) mod tests {
 			.unwrap()
 			.config;
 		for version in [&TLS12, &TLS13] {
-			let client = client_config(&[version], default_kx(), &[H1, H2]);
+			let client = client_config(&[version], symphony_kx(), &[H1, H2]);
 			predict_and_negotiate(server.clone(), client.clone()).await;
 			let (predicted, negotiated, kind) = predict_and_negotiate(server.clone(), client).await;
 			assert_eq!(kind, rustls::HandshakeKind::Resumed, "{version:?}");
