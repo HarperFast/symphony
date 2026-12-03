@@ -550,6 +550,51 @@ export function tlsAlpn(opts: {
 	});
 }
 
+/** True when this runtime's OpenSSL can offer X25519MLKEM768 (3.5 and later; Node 22.20+ bundles it). */
+export function opensslOffersMlKem(): boolean {
+	const [major, minor] = process.versions.openssl.split('.').map(Number);
+	return major > 3 || (major === 3 && minor >= 5);
+}
+
+/**
+ * Round-trip `data` over a verified TLS connection and report the key exchange the client saw.
+ * Node 22 reports a hybrid group as `{}`; later versions name it.
+ */
+export function tlsKeyExchange(opts: {
+	port: number;
+	servername: string;
+	caCert: string;
+	data: Buffer;
+	ecdhCurve?: string;
+	maxVersion?: 'TLSv1.2' | 'TLSv1.3';
+}): Promise<{
+	echoed: Buffer;
+	protocol: string | null;
+	keyExchange: ReturnType<tls.TLSSocket['getEphemeralKeyInfo']>;
+}> {
+	return new Promise((resolve, reject) => {
+		const { port, servername, caCert, data, ecdhCurve, maxVersion } = opts;
+		const socket = tls.connect(
+			{ port, host: '127.0.0.1', servername, ca: caCert, rejectUnauthorized: true, ecdhCurve, maxVersion },
+			() => socket.write(data)
+		);
+		const chunks: Buffer[] = [];
+		socket.on('data', (chunk: Buffer) => {
+			chunks.push(chunk);
+			if (Buffer.concat(chunks).length >= data.length) {
+				resolve({
+					echoed: Buffer.concat(chunks),
+					protocol: socket.getProtocol(),
+					keyExchange: socket.getEphemeralKeyInfo(),
+				});
+				socket.end();
+			}
+		});
+		socket.on('error', reject);
+		setTimeout(() => reject(new Error('tlsKeyExchange timeout')), 5000);
+	});
+}
+
 export interface TlsHandshakeResult {
 	/** True when the server accepted the offered session (ticket or session ID). */
 	reused: boolean;

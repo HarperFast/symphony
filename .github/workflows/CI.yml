@@ -103,8 +103,8 @@ jobs:
               export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
             fi
             # jemalloc's configure links a test program, which the image's clang cannot do for these
-            # targets on its own. aarch64 keeps clang (ring's assembly needs it) and borrows the cross
-            # GCC toolchain's linker and runtime.
+            # targets on its own: x86_64 musl builds C with gcc, and aarch64 gnu points clang at the
+            # cross GCC toolchain's linker and runtime.
             if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
               export CC_x86_64_unknown_linux_musl=gcc
             fi
@@ -113,6 +113,12 @@ jobs:
             fi
             npm run build -- --target ${{ matrix.target }}
             strip --strip-unneeded ${{ matrix.artifact }} 2>/dev/null || true
+            # The addon carries its own static AWS-LC: it needs no system libcrypto, and exports no
+            # OpenSSL symbol beside the copy Node links.
+            readelf -d ${{ matrix.artifact }} > linkage.txt
+            readelf --dyn-syms --wide ${{ matrix.artifact }} >> linkage.txt
+            if grep -vw UND linkage.txt | grep -E 'NEEDED.*(libcrypto|libssl|aws)| (OPENSSL|EVP|CRYPTO|SSL)_'; then exit 1; fi
+            rm linkage.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -155,6 +161,11 @@ jobs:
 
       - name: Build x86_64-apple-darwin
         run: npm run build -- --target x86_64-apple-darwin
+
+      - name: Check the artifacts link no system libcrypto
+        run: |
+          otool -L symphony.darwin-arm64.node symphony.darwin-x64.node > linkage.txt
+          if grep -iE 'libcrypto|libssl' linkage.txt; then exit 1; fi
 
       - name: Upload aarch64 artifact
         uses: actions/upload-artifact@v4

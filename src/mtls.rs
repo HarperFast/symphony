@@ -31,11 +31,14 @@ impl SymphonyClientVerifier {
 				})?;
 		}
 
-		let inner = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-			.build()
-			.map_err(|e| {
-				crate::error::SymphonyError::Config(format!("client verifier build failed: {e}"))
-			})?;
+		let inner = rustls::server::WebPkiClientVerifier::builder_with_provider(
+			Arc::new(root_store),
+			crate::tls::crypto_provider().clone(),
+		)
+		.build()
+		.map_err(|e| {
+			crate::error::SymphonyError::Config(format!("client verifier build failed: {e}"))
+		})?;
 
 		Ok(Arc::new(Self {
 			inner,

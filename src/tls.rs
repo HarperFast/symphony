@@ -1,10 +1,34 @@
 use crate::error::{Result, SymphonyError};
 use crate::mtls::SymphonyClientVerifier;
 use crate::tarpit::FailureHold;
+use rustls::crypto::aws_lc_rs::{self, kx_group};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::ServerConfig;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
+
+/// Key exchange groups for every connection symphony terminates. rustls 0.23 takes the first group in
+/// the client's order that appears here: the list decides which groups can be negotiated, not which
+/// one wins. X25519MLKEM768 is TLS 1.3 only; P-384 serves clients that offer nothing else.
+static KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+	kx_group::X25519MLKEM768,
+	kx_group::X25519,
+	kx_group::SECP256R1,
+	kx_group::SECP384R1,
+];
+
+/// Every config and verifier names this provider rather than the process default, so tests
+/// negotiate what production does.
+pub(crate) fn crypto_provider() -> &'static Arc<CryptoProvider> {
+	static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+	PROVIDER.get_or_init(|| {
+		Arc::new(CryptoProvider {
+			kx_groups: KX_GROUPS.to_vec(),
+			..aws_lc_rs::default_provider()
+		})
+	})
+}
 
 /// Inputs for building a ServerConfig, used as a deduplication key.
 #[derive(Debug)]
@@ -233,6 +257,8 @@ fn build_server_config(
 			.ok_or_else(|| SymphonyError::Config("private key PEM contains no key".into()))?
 	};
 
+	let builder = ServerConfig::builder_with_provider(crypto_provider().clone())
+		.with_safe_default_protocol_versions()?;
 	let mut deferring_verifier = None;
 	let mut cfg = if let Some(m) = mtls {
 		let verifier = SymphonyClientVerifier::build(
@@ -243,12 +269,12 @@ fn build_server_config(
 		if m.defers_chain_check() {
 			deferring_verifier = Some(verifier.clone());
 		}
-		ServerConfig::builder()
+		builder
 			.with_client_cert_verifier(verifier)
 			.with_single_cert(certs, key)
 			.map_err(SymphonyError::Tls)?
 	} else {
-		ServerConfig::builder()
+		builder
 			.with_no_client_auth()
 			.with_single_cert(certs, key)
 			.map_err(SymphonyError::Tls)?
@@ -277,7 +303,7 @@ fn build_server_config(
 	}
 
 	cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(1024);
-	cfg.ticketer = rustls::crypto::ring::Ticketer::new().map_err(SymphonyError::Tls)?;
+	cfg.ticketer = aws_lc_rs::Ticketer::new().map_err(SymphonyError::Tls)?;
 
 	Ok(CachedConfig {
 		config: Arc::new(cfg),
@@ -286,10 +312,8 @@ fn build_server_config(
 }
 
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-	let digest = ring::digest::digest(&ring::digest::SHA256, data);
-	let mut out = [0u8; 32];
-	out.copy_from_slice(digest.as_ref());
-	out
+	use sha2::{Digest, Sha256};
+	Sha256::digest(data).into()
 }
 
 #[cfg(test)]
@@ -345,5 +369,100 @@ mod tests {
 				"a referenced config must survive pressure eviction"
 			);
 		}
+	}
+
+	/// The group a client offering `groups` negotiates with a cached config, as both ends see it.
+	async fn negotiated_group(
+		version: &'static rustls::SupportedProtocolVersion,
+		groups: &[&'static dyn SupportedKxGroup],
+	) -> (rustls::NamedGroup, rustls::HandshakeKind) {
+		let server = TlsConfigCache::new()
+			.get_or_build(
+				&CertSpec {
+					cert_chain_pem: CERT_A.to_vec(),
+					private_key_pem: KEY_A.to_vec().into(),
+				},
+				None,
+				false,
+			)
+			.unwrap()
+			.config;
+		let client = crate::proxy_conn::tests::client_config(&[version], groups.to_vec(), &[]);
+		let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+		let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+		let (server, client) = tokio::join!(
+			tokio_rustls::TlsAcceptor::from(server).accept(server_io),
+			tokio_rustls::TlsConnector::from(client).connect(name, client_io),
+		);
+		let (server, client) = (server.unwrap(), client.unwrap());
+		let server = server.get_ref().1;
+		let group = server.negotiated_key_exchange_group().unwrap().name();
+		assert_eq!(
+			client
+				.get_ref()
+				.1
+				.negotiated_key_exchange_group()
+				.map(|g| g.name()),
+			Some(group)
+		);
+		(group, server.handshake_kind().unwrap())
+	}
+
+	#[tokio::test]
+	async fn a_client_offering_the_hybrid_group_negotiates_it() {
+		use rustls::version::TLS13;
+		use rustls::{HandshakeKind, NamedGroup};
+		let offers: [&[&dyn SupportedKxGroup]; 2] = [
+			&[kx_group::X25519MLKEM768, kx_group::X25519],
+			aws_lc_rs::DEFAULT_KX_GROUPS,
+		];
+		for offer in offers {
+			assert_eq!(
+				negotiated_group(&TLS13, offer).await,
+				(NamedGroup::X25519MLKEM768, HandshakeKind::Full),
+				"{offer:?}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_classical_client_negotiates_its_group() {
+		use rustls::version::{TLS12, TLS13};
+		use rustls::NamedGroup;
+		for version in [&TLS12, &TLS13] {
+			for (group, name) in [
+				(kx_group::X25519, NamedGroup::X25519),
+				(kx_group::SECP256R1, NamedGroup::secp256r1),
+				(kx_group::SECP384R1, NamedGroup::secp384r1),
+			] {
+				assert_eq!(
+					negotiated_group(version, &[group]).await,
+					(name, rustls::HandshakeKind::Full),
+					"{version:?}"
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn tls12_negotiates_the_first_classical_group_offered() {
+		assert_eq!(
+			negotiated_group(&rustls::version::TLS12, KX_GROUPS).await.0,
+			rustls::NamedGroup::X25519
+		);
+	}
+
+	/// The server list decides membership only: a client that ranks X25519 first gets it.
+	#[tokio::test]
+	async fn the_client_order_decides_among_shared_groups() {
+		assert_eq!(
+			negotiated_group(
+				&rustls::version::TLS13,
+				&[kx_group::X25519, kx_group::X25519MLKEM768]
+			)
+			.await
+			.0,
+			rustls::NamedGroup::X25519
+		);
 	}
 }
