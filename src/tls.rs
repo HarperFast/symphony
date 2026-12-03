@@ -411,9 +411,10 @@ mod tests {
 	async fn a_client_offering_the_hybrid_group_negotiates_it() {
 		use rustls::version::TLS13;
 		use rustls::{HandshakeKind, NamedGroup};
-		let offers: [&[&dyn SupportedKxGroup]; 2] = [
+		let offers: [&[&dyn SupportedKxGroup]; 3] = [
 			&[kx_group::X25519MLKEM768, kx_group::X25519],
 			aws_lc_rs::DEFAULT_KX_GROUPS,
+			KX_GROUPS,
 		];
 		for offer in offers {
 			assert_eq!(
