@@ -27,8 +27,9 @@ interface Arm {
 	name: string;
 	ecdhCurve?: string;
 	resume?: boolean;
-	/** Marks a bulk arm: the one TLS 1.3 suite its client offers. */
+	/** Marks a bulk arm: the one suite its client offers. */
 	ciphers?: string;
+	maxVersion?: 'TLSv1.2';
 }
 
 const HANDSHAKE_ARMS: Arm[] = [
@@ -38,9 +39,19 @@ const HANDSHAKE_ARMS: Arm[] = [
 	{ name: 'resumed, client default groups', resume: true },
 ];
 
-const BULK_ARMS: Arm[] = ['TLS_AES_256_GCM_SHA384', 'TLS_AES_128_GCM_SHA256', 'TLS_CHACHA20_POLY1305_SHA256'].map(
-	(suite) => ({ name: `bulk echo, ${suite}`, ciphers: suite })
-);
+const BULK_ARMS: Arm[] = [
+	...['TLS_AES_256_GCM_SHA384', 'TLS_AES_128_GCM_SHA256', 'TLS_CHACHA20_POLY1305_SHA256'].map((suite) => ({
+		name: `bulk echo, TLS 1.3 ${suite}`,
+		ciphers: suite,
+	})),
+	...['ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-RSA-CHACHA20-POLY1305'].map((suite) => ({
+		name: `bulk echo, TLS 1.2 ${suite}`,
+		ciphers: suite,
+		maxVersion: 'TLSv1.2' as const,
+	})),
+];
+
+const ANSWER_MS = 30_000;
 
 const CHUNK = Buffer.alloc(64 * 1024, 7);
 
@@ -58,6 +69,7 @@ const connectOptions = (port: number, arm: Arm, session?: Buffer): tls.Connectio
 	rejectUnauthorized: false,
 	ecdhCurve: arm.ecdhCurve,
 	ciphers: arm.ciphers,
+	maxVersion: arm.maxVersion,
 	session,
 });
 
@@ -80,8 +92,14 @@ function seedSession(port: number, arm: Arm): Promise<Buffer> {
 			resolve(session);
 			socket.destroy();
 		});
-		socket.once('error', reject);
-		socket.once('close', () => reject(new Error('the connection closed before a session ticket arrived')));
+		socket.once('error', (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
+		socket.once('close', () => {
+			clearTimeout(timer);
+			reject(new Error('the connection closed before a session ticket arrived'));
+		});
 	});
 }
 
@@ -126,6 +144,7 @@ async function runClient(): Promise<void> {
 		concurrency: number;
 		bulkBytes: number;
 	};
+	process.once('disconnect', () => process.exit(1));
 	const session = arm.resume ? await seedSession(port, arm) : undefined;
 	const report: Report = { completed: 0, resumed: 0, bytes: 0, label: '' };
 	let started = 0;
@@ -150,7 +169,7 @@ async function runClient(): Promise<void> {
 	process.send!('ready');
 	await go;
 	await Promise.all(Array.from({ length: concurrency }, arm.ciphers ? echoLane : handshakeLane));
-	process.send!(report);
+	process.send!(report, () => process.exit(0));
 }
 
 /** The proxy process: answers 'cpu' with its process CPU time, which includes every native thread. */
@@ -170,6 +189,7 @@ async function runProxy(): Promise<void> {
 		],
 	});
 	await proxy.start();
+	process.once('disconnect', () => void proxy.stop().finally(() => process.exit(1)));
 	process.on('message', (message) => {
 		if (message === 'cpu') process.send!(process.cpuUsage());
 		else void proxy.stop().then(() => process.exit(0));
@@ -177,27 +197,45 @@ async function runProxy(): Promise<void> {
 	process.send!({ port });
 }
 
-/** A child that exits before answering fails the run instead of leaving it waiting forever. */
-const nextMessage = <T>(child: ChildProcess): Promise<T> =>
+/** A child that exits or stalls before answering fails the run instead of leaving it waiting forever. */
+const nextMessage = <T>(child: ChildProcess, timeoutMs?: number): Promise<T> =>
 	new Promise((resolve, reject) => {
 		if (!child.connected) return reject(new Error(`child ${child.pid} exited before answering`));
-		const gone = () => {
+		const settle = (error: Error | undefined, message?: T) => {
+			clearTimeout(timer);
 			child.off('message', answered);
-			reject(new Error(`child ${child.pid} exited before answering`));
-		};
-		const answered = (message: T) => {
 			child.off('disconnect', gone);
-			resolve(message);
+			if (error) reject(error);
+			else resolve(message as T);
 		};
-		child.once('disconnect', gone);
+		const answered = (message: T) => settle(undefined, message);
+		const gone = () => settle(new Error(`child ${child.pid} exited before answering`));
+		const timer =
+			timeoutMs === undefined
+				? undefined
+				: setTimeout(() => settle(new Error(`child ${child.pid} did not answer within ${timeoutMs} ms`)), timeoutMs);
 		child.once('message', answered);
+		child.once('disconnect', gone);
 	});
 
-const exited = (child: ChildProcess): Promise<void> =>
-	new Promise((resolve) => {
+const send = (child: ChildProcess, message: string): Promise<void> =>
+	new Promise((resolve, reject) => {
+		if (!child.connected) return reject(new Error(`child ${child.pid} is gone`));
+		child.send(message, (error) => (error ? reject(error) : resolve()));
+	});
+
+async function stop(child: ChildProcess): Promise<void> {
+	const exit = new Promise<void>((resolve) => {
 		if (child.exitCode !== null || child.signalCode !== null) resolve();
 		else child.once('exit', () => resolve());
 	});
+	if (child.connected) child.send('stop', () => {});
+	const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+	await exit;
+	clearTimeout(timer);
+	if (child.exitCode !== 0)
+		throw new Error(`proxy child ${child.pid} exited with ${child.exitCode ?? child.signalCode}`);
+}
 
 async function main(): Promise<void> {
 	const handshakes = option('handshakes', 1200);
@@ -229,22 +267,25 @@ async function main(): Promise<void> {
 	try {
 		for (const { name, cert, key, arms } of certs) {
 			const proxyProcess = start(['--proxy', JSON.stringify({ cert, key, upstreamPath, workers })]);
-			const { port } = await nextMessage<{ port: number }>(proxyProcess);
+			const { port } = await nextMessage<{ port: number }>(proxyProcess, ANSWER_MS);
 			const cpu = async () => {
-				proxyProcess.send('cpu');
-				const { user, system } = await nextMessage<NodeJS.CpuUsage>(proxyProcess);
+				const [{ user, system }] = await Promise.all([
+					nextMessage<NodeJS.CpuUsage>(proxyProcess, ANSWER_MS),
+					send(proxyProcess, 'cpu'),
+				]);
 				return user + system;
 			};
 			const run = async (arm: Arm, count = perClient) => {
 				const children = Array.from({ length: clients }, () =>
 					start(['--client', JSON.stringify({ port, arm, count, concurrency, bulkBytes })])
 				);
-				await Promise.all(children.map((child) => nextMessage(child)));
+				await Promise.all(children.map((child) => nextMessage(child, ANSWER_MS)));
 				const cpuBefore = await cpu();
 				const started = process.hrtime.bigint();
-				const results = children.map((child) => nextMessage<Report>(child));
-				for (const child of children) child.send('go');
-				const reports = await Promise.all(results);
+				const [reports] = await Promise.all([
+					Promise.all(children.map((child) => nextMessage<Report>(child))),
+					Promise.all(children.map((child) => send(child, 'go'))),
+				]);
 				const seconds = Number(process.hrtime.bigint() - started) / 1e9;
 				const sum = (field: 'completed' | 'resumed' | 'bytes') =>
 					reports.reduce((total, report) => total + report[field], 0);
@@ -261,7 +302,7 @@ async function main(): Promise<void> {
 			await run(HANDSHAKE_ARMS[0], Math.ceil(perClient / 5));
 			for (const arm of arms) {
 				const { seconds, cpuMicros, completed, resumed, mib, label } = await run(arm);
-				const prefix = `${name.padEnd(12)} ${arm.name.padEnd(42)}`;
+				const prefix = `${name.padEnd(12)} ${arm.name.padEnd(52)}`;
 				if (arm.ciphers) {
 					console.log(
 						`${prefix} ${(mib / seconds).toFixed(0).padStart(6)} MiB/s each way ` +
@@ -275,8 +316,7 @@ async function main(): Promise<void> {
 					);
 				}
 			}
-			if (proxyProcess.connected) proxyProcess.send('stop');
-			await exited(proxyProcess);
+			await stop(proxyProcess);
 		}
 	} finally {
 		for (const child of live) child.kill();
