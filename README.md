@@ -1298,7 +1298,7 @@ A writer waiting for generation `G` reads them like this:
 
 ## Building from source
 
-Requirements: Rust stable (1.70+), Node.js 18+, `@napi-rs/cli`.
+Requirements: Rust 1.94.1 (pinned in `rust-toolchain.toml`; Cargo ≥ 1.78 is required for lockfile v4), Node.js 18+, `@napi-rs/cli`.
 
 ```bash
 npm install
@@ -1319,12 +1319,12 @@ Use the napi-rs Docker images (same ones used in CI):
 # x64 musl (Alpine)
 docker run --rm -v $(pwd):/build -w /build \
   ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-alpine \
-  npm run build -- --target x86_64-unknown-linux-musl --cargo-flags=--locked
+  sh -ec 'cargo fetch --locked --target x86_64-unknown-linux-musl && npm run build -- --target x86_64-unknown-linux-musl --cargo-flags=--locked'
 
 # arm64 glibc
 docker run --rm -v $(pwd):/build -w /build \
   ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian-aarch64 \
-  npm run build -- --target aarch64-unknown-linux-gnu --cargo-flags=--locked
+  sh -ec 'cargo fetch --locked --target aarch64-unknown-linux-gnu && npm run build -- --target aarch64-unknown-linux-gnu --cargo-flags=--locked'
 ```
 
 ---

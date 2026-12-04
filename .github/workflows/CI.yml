@@ -111,6 +111,8 @@ jobs:
             if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
               export CC_aarch64_unknown_linux_gnu=aarch64-unknown-linux-gnu-gcc
             fi
+            # napi build runs an unlocked `cargo metadata` first, so enforce Cargo.lock before invoking it.
+            cargo fetch --locked --target ${{ matrix.target }}
             npm run build -- --target ${{ matrix.target }} --cargo-flags=--locked
             strip --strip-unneeded ${{ matrix.artifact }} 2>/dev/null || true
             # The addon carries its own static AWS-LC, whose symbols are prefixed: fail on a libcrypto,
@@ -158,6 +160,10 @@ jobs:
 
       - name: Install dependencies
         run: npm install --ignore-scripts
+
+      # napi build runs an unlocked `cargo metadata` first, so enforce Cargo.lock before invoking it.
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 
       - name: Build aarch64-apple-darwin
         run: npm run build -- --target aarch64-apple-darwin --cargo-flags=--locked
