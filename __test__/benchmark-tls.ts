@@ -49,6 +49,8 @@ const BULK_ARMS: Arm[] = [
 ];
 
 const ANSWER_MS = 30_000;
+// A measured arm takes a few seconds at the default sizes; this only bounds a lane that goes silent.
+const RUN_MS = 600_000;
 
 const CHUNK = Buffer.alloc(64 * 1024, 7);
 
@@ -72,8 +74,23 @@ const connectOptions = (port: number, arm: Arm, session?: Buffer): tls.Connectio
 
 function handshake(port: number, arm: Arm, session?: Buffer): Promise<tls.TLSSocket> {
 	return new Promise((resolve, reject) => {
-		const socket = tls.connect(connectOptions(port, arm, session), () => resolve(socket));
-		socket.on('error', reject);
+		const socket = tls.connect(connectOptions(port, arm, session));
+		const settle = (error?: Error) => {
+			clearTimeout(timer);
+			socket.off('secureConnect', connected).off('error', settle).off('close', closed);
+			if (error) {
+				socket.destroy();
+				reject(error);
+				return;
+			}
+			// A later error closes the socket, which is what the echo and readiness checks look for.
+			socket.on('error', () => socket.destroy());
+			resolve(socket);
+		};
+		const connected = () => settle();
+		const closed = () => settle(new Error('the connection closed during its handshake'));
+		const timer = setTimeout(() => settle(new Error('the handshake did not finish within 5 s')), 5000);
+		socket.once('secureConnect', connected).once('error', settle).once('close', closed);
 	});
 }
 
@@ -174,7 +191,7 @@ async function runClient(): Promise<void> {
 		report.bytes += bulkBytes;
 	};
 	if (arm.bulk) {
-		if (bulkSockets[0].destroyed) throw new Error('the first bulk connection closed after its warm-up');
+		if (bulkSockets.some((socket) => socket.destroyed)) throw new Error('a bulk connection closed after its warm-up');
 		report.label = `suite=${bulkSockets[0].getCipher().standardName}`;
 	}
 	const go = new Promise<void>((resolve) => process.once('message', () => resolve()));
@@ -206,6 +223,8 @@ async function runProxy(): Promise<void> {
 	});
 	stopProxy = () => proxy.stop();
 	await proxy.start();
+	// The disconnect handler is already stopping the proxy, and exits once it has.
+	if (!process.connected) return;
 	process.on('message', (message) => {
 		if (message === 'cpu') tell(process.cpuUsage());
 		else void proxy.stop().then(() => process.exit(0));
@@ -262,7 +281,7 @@ async function main(): Promise<void> {
 	const perClient = Math.ceil(handshakes / clients);
 	const upstreamPath = join(tmpdir(), `symphony-tls-bench-${process.pid}.sock`);
 	const upstream = net.createServer((socket) => socket.on('error', () => {}).pipe(socket));
-	await new Promise<void>((resolve) => upstream.listen(upstreamPath, resolve));
+	await new Promise<void>((resolve, reject) => upstream.once('error', reject).listen(upstreamPath, resolve));
 	const live = new Set<ChildProcess>();
 	const start = (args: string[]) => {
 		const child = fork(__filename, args);
@@ -298,7 +317,7 @@ async function main(): Promise<void> {
 				const cpuBefore = await cpu();
 				const started = process.hrtime.bigint();
 				const [reports] = await Promise.all([
-					Promise.all(children.map((child) => nextMessage<Report>(child))),
+					Promise.all(children.map((child) => nextMessage<Report>(child, RUN_MS))),
 					Promise.all(children.map((child) => send(child, 'go'))),
 				]);
 				const seconds = Number(process.hrtime.bigint() - started) / 1e9;

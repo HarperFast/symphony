@@ -413,7 +413,7 @@ Two further things are deliberately *not* solved: rustls' aws-lc-rs `Ticketer` r
 
 ### One crypto provider: aws-lc-rs with X25519MLKEM768 (`tls::crypto_provider`)
 aws-lc-rs is the only crypto library linked, because it offers the hybrid post-quantum
-X25519MLKEM768 that current browsers and Node ≥ 22.20 send first (ring has no ML-KEM). `ring`
+X25519MLKEM768 that current browsers and Node 22.20+/24.5+ send first (ring has no ML-KEM). `ring`
 appears in `Cargo.lock` only as an inactive optional dependency of rustls-webpki
 (`cargo tree -i ring --target all` prints nothing).
 

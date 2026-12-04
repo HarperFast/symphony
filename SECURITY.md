@@ -124,7 +124,7 @@ and TLS 1.3** with rustls's default cipher suites. The key-exchange groups are f
 code (`KX_GROUPS` in `src/tls.rs`): the hybrid post-quantum **X25519MLKEM768** (TLS 1.3
 only), then **X25519**, **P-256** and **P-384**. rustls picks the first group in the
 client's preference order that is on this list, so a client that prefers X25519MLKEM768
-(current browsers, Node ≥ 22.20) gets a post-quantum key exchange. That covers key
+(current browsers, Node 22.20+ and 24.5+) gets a post-quantum key exchange. That covers key
 exchange on connections Symphony terminates only: authentication uses whatever
 certificates the operator configures, and passthrough routes negotiate with the
 upstream. mTLS client verification accepts aws-lc-rs's default signature algorithms,
