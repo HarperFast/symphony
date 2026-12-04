@@ -302,6 +302,9 @@ async function main(): Promise<void> {
 					Promise.all(children.map((child) => send(child, 'go'))),
 				]);
 				const seconds = Number(process.hrtime.bigint() - started) / 1e9;
+				// A client counts a handshake at secureConnect, before the proxy has verified its Finished
+				// and issued tickets; the idle wait lets that tail land inside the CPU sample.
+				await new Promise((resolve) => setTimeout(resolve, 200));
 				const sum = (field: 'completed' | 'resumed' | 'bytes') =>
 					reports.reduce((total, report) => total + report[field], 0);
 				return {
