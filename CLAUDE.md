@@ -549,10 +549,14 @@ npm test
 Cargo manifests or lockfiles, or Rust toolchain/formatter configuration (`rust-toolchain.toml`,
 `rustfmt.toml`), run these Rust CI checks before pushing:
 ```bash
-cargo test
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets
 cargo fmt --check
 ```
+
+`Cargo.lock` is committed and enforced with `--locked` in CI and the release workflow. After any
+`Cargo.toml` edit — including a release version bump — update `Cargo.lock` (for a version bump,
+`cargo update --workspace`) and commit it in the same change.
 
 CI runs these Rust checks on Linux (`ubuntu-latest`), and its result is authoritative. On macOS,
 the Linux-only `#[cfg(target_os = "linux")]` branches are not compiled. Run `cargo test`
