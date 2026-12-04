@@ -425,8 +425,8 @@ appears in `Cargo.lock` only as an inactive optional dependency of rustls-webpki
 - **`KX_GROUPS` decides membership, not ranking.** rustls 0.23 takes the first group in the client's
   order that is on the list (`server/hs.rs` `choose_suite_and_kx_group`), so a client that ranks X25519
   above the hybrid gets X25519 (`the_client_order_decides_among_shared_groups`). The list is pinned
-  rather than rustls's default because that default changes between patch releases and the lockfile
-  is not committed. P-384 stays for clients that offer only it. X25519MLKEM768 is TLS 1.3 only.
+  rather than rustls's default because that default changes between patch releases, which a lock
+  update can pull in. P-384 stays for clients that offer only it. X25519MLKEM768 is TLS 1.3 only.
 - **The static AWS-LC is built from the crate.** `.cargo/config.toml` forces
   `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_STATIC=1`, and CI fails an artifact that needs a libcrypto,
   libssl or libaws library or has an unprefixed `OPENSSL_`/`EVP_`/`CRYPTO_`/`SSL_` symbol (AWS-LC's
