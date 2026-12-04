@@ -91,6 +91,7 @@ function seedSession(port: number, arm: Arm): Promise<Buffer> {
 		});
 		socket.once('error', (error) => {
 			clearTimeout(timer);
+			socket.destroy();
 			reject(error);
 		});
 		socket.once('close', () => {
@@ -102,23 +103,26 @@ function seedSession(port: number, arm: Arm): Promise<Buffer> {
 
 function echo(socket: tls.TLSSocket, bytes: number): Promise<void> {
 	return new Promise((resolve, reject) => {
+		if (socket.destroyed) return reject(new Error('the connection closed before its echo started'));
 		let sent = 0;
 		let received = 0;
+		const settle = (error?: Error) => {
+			socket.off('data', onData).off('error', settle).off('close', onClose);
+			if (error) reject(error);
+			else resolve();
+		};
+		const onData = (data: Buffer) => {
+			received += data.length;
+			if (received >= bytes) settle();
+		};
+		const onClose = () => settle(new Error(`the connection closed after ${received} of ${bytes} bytes`));
 		const pump = () => {
 			while (sent < bytes) {
 				sent += CHUNK.length;
 				if (!socket.write(CHUNK)) return void socket.once('drain', pump);
 			}
 		};
-		socket.on('data', (data: Buffer) => {
-			received += data.length;
-			if (received >= bytes) {
-				resolve();
-				socket.destroy();
-			}
-		});
-		socket.on('error', reject);
-		socket.on('close', () => reject(new Error(`the connection closed after ${received} of ${bytes} bytes`)));
+		socket.on('data', onData).on('error', settle).on('close', onClose);
 		pump();
 	});
 }
@@ -153,12 +157,15 @@ async function runClient(): Promise<void> {
 			socket.destroy();
 		}
 	};
-	// Bulk connections open before the measured window, so it holds only record encryption.
+	// Bulk connections open, and the server finishes their handshakes and upstream connects, before
+	// the measured window, so it holds only record encryption.
 	const bulkSockets = arm.bulk
 		? await Promise.all(Array.from({ length: concurrency }, () => handshake(port, arm)))
 		: [];
+	await Promise.all(bulkSockets.map((socket) => echo(socket, CHUNK.length)));
 	const echoLane = async (socket: tls.TLSSocket) => {
 		await echo(socket, bulkBytes);
+		socket.destroy();
 		report.completed++;
 		report.bytes += bulkBytes;
 	};
@@ -171,7 +178,7 @@ async function runClient(): Promise<void> {
 	process.send!(report, () => process.exit(0));
 }
 
-/** The proxy process: answers 'cpu' with its process CPU time, which includes every native thread. */
+/** Its `process.cpuUsage()` includes the proxy's native worker threads. */
 async function runProxy(): Promise<void> {
 	const { cert, key, upstreamPath, workers } = JSON.parse(process.argv[3]);
 	const port = await getFreePort();
@@ -182,13 +189,14 @@ async function runProxy(): Promise<void> {
 			{
 				sni: 'localhost',
 				upstreams: [{ kind: 'uds', path: upstreamPath }],
+				sourceAddressHeader: 'none',
 				terminateTls: true,
 				cert: { certChain: cert, privateKey: key },
 			},
 		],
 	});
-	await proxy.start();
 	process.once('disconnect', () => void proxy.stop().finally(() => process.exit(1)));
+	await proxy.start();
 	process.on('message', (message) => {
 		if (message === 'cpu') process.send!(process.cpuUsage());
 		else void proxy.stop().then(() => process.exit(0));
@@ -196,7 +204,6 @@ async function runProxy(): Promise<void> {
 	process.send!({ port });
 }
 
-/** A child that exits or stalls before answering fails the run instead of leaving it waiting forever. */
 const nextMessage = <T>(child: ChildProcess, timeoutMs?: number): Promise<T> =>
 	new Promise((resolve, reject) => {
 		if (!child.connected) return reject(new Error(`child ${child.pid} exited before answering`));

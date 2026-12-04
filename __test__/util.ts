@@ -577,12 +577,20 @@ export function tlsKeyExchange(opts: {
 		);
 		const timer = setTimeout(() => {
 			socket.destroy();
-			reject(new Error('tlsKeyExchange timeout'));
+			fail(new Error('tlsKeyExchange timeout'));
 		}, 5000);
 		const chunks: Buffer[] = [];
+		let settled = false;
+		const fail = (error: Error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			reject(error);
+		};
 		socket.on('data', (chunk: Buffer) => {
 			chunks.push(chunk);
-			if (Buffer.concat(chunks).length >= data.length) {
+			if (!settled && Buffer.concat(chunks).length >= data.length) {
+				settled = true;
 				clearTimeout(timer);
 				resolve({
 					echoed: Buffer.concat(chunks),
@@ -592,14 +600,10 @@ export function tlsKeyExchange(opts: {
 				socket.end();
 			}
 		});
-		socket.on('error', (error) => {
-			clearTimeout(timer);
-			reject(error);
-		});
-		socket.on('close', () => {
-			clearTimeout(timer);
-			reject(new Error(`tlsKeyExchange: closed after ${Buffer.concat(chunks).length} of ${data.length} bytes`));
-		});
+		socket.on('error', fail);
+		socket.on('close', () =>
+			fail(new Error(`tlsKeyExchange: closed after ${Buffer.concat(chunks).length} of ${data.length} bytes`))
+		);
 	});
 }
 

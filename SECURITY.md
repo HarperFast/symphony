@@ -151,9 +151,11 @@ rather than the customer inferring them from dependency versions.
 - **FIPS 140-3:** rustls supports a FIPS-validated path through the same **`aws-lc-rs`**
   CryptoProvider, via its `fips` feature (which builds `aws-lc-fips-sys` and needs CMake
   and Go on every build target). Symphony reaches crypto only through that provider
-  (`tls::crypto_provider()`), so a FIPS build changes the provider's feature, not call
-  sites. The remaining non-provider hashes — JA3's `md-5`, and `sha2` for JA4 and the
-  cert-dedup cache key — are identity labels, not security functions.
+  (`tls::crypto_provider()`), so a FIPS build changes the provider's feature and drops
+  X25519 from its `KX_GROUPS` (rustls counts X25519MLKEM768, P-256 and P-384 as
+  approved, not X25519), not other call sites. The remaining non-provider hashes —
+  JA3's `md-5`, and `sha2` for JA4 and the cert-dedup cache key — are identity labels,
+  not security functions.
 
 None of item 4 is implemented yet; it is recorded here so the design stays open and so
 reviewers get a consistent answer about the current state versus the roadmap.

@@ -112,8 +112,9 @@ jobs:
             fi
             npm run build -- --target ${{ matrix.target }}
             strip --strip-unneeded ${{ matrix.artifact }} 2>/dev/null || true
-            # The addon carries its own static AWS-LC: it must not need a system libcrypto, nor import or
-            # export an OpenSSL symbol, which would resolve against the copy Node links.
+            # The addon carries its own static AWS-LC, whose symbols are prefixed: fail on a libcrypto,
+            # libssl or libaws dependency, or an unprefixed OPENSSL_/EVP_/CRYPTO_/SSL_ symbol, which would
+            # bind to the copy Node links.
             readelf -d ${{ matrix.artifact }} > linkage.txt
             readelf --dyn-syms --wide ${{ matrix.artifact }} >> linkage.txt
             if grep -E 'NEEDED.*(libcrypto|libssl|libaws)| (OPENSSL|EVP|CRYPTO|SSL)_' linkage.txt; then exit 1; fi
