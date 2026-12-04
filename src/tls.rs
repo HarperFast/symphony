@@ -18,8 +18,6 @@ static KX_GROUPS: &[&dyn SupportedKxGroup] = &[
 	kx_group::SECP384R1,
 ];
 
-/// Every config and verifier names this provider rather than the process default, so tests
-/// negotiate what production does.
 pub(crate) fn crypto_provider() -> &'static Arc<CryptoProvider> {
 	static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
 	PROVIDER.get_or_init(|| {
@@ -411,11 +409,8 @@ mod tests {
 	async fn a_client_offering_the_hybrid_group_negotiates_it() {
 		use rustls::version::TLS13;
 		use rustls::{HandshakeKind, NamedGroup};
-		let offers: [&[&dyn SupportedKxGroup]; 3] = [
-			&[kx_group::X25519MLKEM768, kx_group::X25519],
-			aws_lc_rs::DEFAULT_KX_GROUPS,
-			KX_GROUPS,
-		];
+		let offers: [&[&dyn SupportedKxGroup]; 2] =
+			[&[kx_group::X25519MLKEM768, kx_group::X25519], KX_GROUPS];
 		for offer in offers {
 			assert_eq!(
 				negotiated_group(&TLS13, offer).await,

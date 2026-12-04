@@ -27,9 +27,7 @@ interface Arm {
 	name: string;
 	ecdhCurve?: string;
 	resume?: boolean;
-	/** Marks a bulk arm: the one suite its client offers. */
-	ciphers?: string;
-	maxVersion?: 'TLSv1.2';
+	bulk?: { ciphers: string; maxVersion?: 'TLSv1.2' };
 }
 
 const HANDSHAKE_ARMS: Arm[] = [
@@ -40,14 +38,13 @@ const HANDSHAKE_ARMS: Arm[] = [
 ];
 
 const BULK_ARMS: Arm[] = [
-	...['TLS_AES_256_GCM_SHA384', 'TLS_AES_128_GCM_SHA256', 'TLS_CHACHA20_POLY1305_SHA256'].map((suite) => ({
-		name: `bulk echo, TLS 1.3 ${suite}`,
-		ciphers: suite,
+	...['TLS_AES_256_GCM_SHA384', 'TLS_AES_128_GCM_SHA256', 'TLS_CHACHA20_POLY1305_SHA256'].map((ciphers) => ({
+		name: `bulk echo, TLS 1.3 ${ciphers}`,
+		bulk: { ciphers },
 	})),
-	...['ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-RSA-CHACHA20-POLY1305'].map((suite) => ({
-		name: `bulk echo, TLS 1.2 ${suite}`,
-		ciphers: suite,
-		maxVersion: 'TLSv1.2' as const,
+	...['ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-RSA-CHACHA20-POLY1305'].map((ciphers) => ({
+		name: `bulk echo, TLS 1.2 ${ciphers}`,
+		bulk: { ciphers, maxVersion: 'TLSv1.2' as const },
 	})),
 ];
 
@@ -68,8 +65,8 @@ const connectOptions = (port: number, arm: Arm, session?: Buffer): tls.Connectio
 	servername: 'localhost',
 	rejectUnauthorized: false,
 	ecdhCurve: arm.ecdhCurve,
-	ciphers: arm.ciphers,
-	maxVersion: arm.maxVersion,
+	ciphers: arm.bulk?.ciphers,
+	maxVersion: arm.bulk?.maxVersion,
 	session,
 });
 
@@ -103,29 +100,26 @@ function seedSession(port: number, arm: Arm): Promise<Buffer> {
 	});
 }
 
-/** Resolves with the negotiated suite once all `bytes` have come back. */
-function echo(port: number, arm: Arm, bytes: number): Promise<string> {
+function echo(socket: tls.TLSSocket, bytes: number): Promise<void> {
 	return new Promise((resolve, reject) => {
+		let sent = 0;
 		let received = 0;
-		const socket = tls.connect(connectOptions(port, arm), () => {
-			let sent = 0;
-			const pump = () => {
-				while (sent < bytes) {
-					sent += CHUNK.length;
-					if (!socket.write(CHUNK)) return void socket.once('drain', pump);
-				}
-			};
-			pump();
-		});
+		const pump = () => {
+			while (sent < bytes) {
+				sent += CHUNK.length;
+				if (!socket.write(CHUNK)) return void socket.once('drain', pump);
+			}
+		};
 		socket.on('data', (data: Buffer) => {
 			received += data.length;
 			if (received >= bytes) {
-				resolve(socket.getCipher().standardName);
+				resolve();
 				socket.destroy();
 			}
 		});
 		socket.on('error', reject);
 		socket.on('close', () => reject(new Error(`the connection closed after ${received} of ${bytes} bytes`)));
+		pump();
 	});
 }
 
@@ -159,16 +153,21 @@ async function runClient(): Promise<void> {
 			socket.destroy();
 		}
 	};
-	const echoLane = async () => {
-		const suite = await echo(port, arm, bulkBytes);
+	// Bulk connections open before the measured window, so it holds only record encryption.
+	const bulkSockets = arm.bulk
+		? await Promise.all(Array.from({ length: concurrency }, () => handshake(port, arm)))
+		: [];
+	const echoLane = async (socket: tls.TLSSocket) => {
+		await echo(socket, bulkBytes);
 		report.completed++;
 		report.bytes += bulkBytes;
-		report.label ||= `suite=${suite}`;
 	};
+	if (bulkSockets.length) report.label = `suite=${bulkSockets[0].getCipher().standardName}`;
 	const go = new Promise<void>((resolve) => process.once('message', () => resolve()));
 	process.send!('ready');
 	await go;
-	await Promise.all(Array.from({ length: concurrency }, arm.ciphers ? echoLane : handshakeLane));
+	if (arm.bulk) await Promise.all(bulkSockets.map(echoLane));
+	else await Promise.all(Array.from({ length: concurrency }, handshakeLane));
 	process.send!(report, () => process.exit(0));
 }
 
@@ -303,7 +302,7 @@ async function main(): Promise<void> {
 			for (const arm of arms) {
 				const { seconds, cpuMicros, completed, resumed, mib, label } = await run(arm);
 				const prefix = `${name.padEnd(12)} ${arm.name.padEnd(52)}`;
-				if (arm.ciphers) {
+				if (arm.bulk) {
 					console.log(
 						`${prefix} ${(mib / seconds).toFixed(0).padStart(6)} MiB/s each way ` +
 							`${(cpuMicros / mib).toFixed(0).padStart(5)} µs proxy CPU/MiB  ${label}`
