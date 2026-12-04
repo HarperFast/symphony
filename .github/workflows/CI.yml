@@ -103,20 +103,23 @@ jobs:
               export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
             fi
             # jemalloc's configure links a test program, which the image's clang cannot do for these
-            # targets on its own.
+            # targets on its own. On aarch64, aws-lc-sys compiles with the image's TARGET_CC (the cross
+            # GCC) whatever CC says, so jemalloc uses that GCC too.
             if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
               export CC_x86_64_unknown_linux_musl=gcc
             fi
             if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-              export CFLAGS_aarch64_unknown_linux_gnu="${CFLAGS:-} --gcc-toolchain=/usr/aarch64-unknown-linux-gnu"
+              export CC_aarch64_unknown_linux_gnu=aarch64-unknown-linux-gnu-gcc
             fi
             npm run build -- --target ${{ matrix.target }}
             strip --strip-unneeded ${{ matrix.artifact }} 2>/dev/null || true
             # The addon carries its own static AWS-LC, whose symbols are prefixed: fail on a libcrypto,
             # libssl or libaws dependency, or an unprefixed OPENSSL_/EVP_/CRYPTO_/SSL_ symbol, which would
-            # bind to the copy Node links.
+            # bind to the copy Node links. The exception is AWS-LC's allocator hooks, weak references a
+            # host may define and OpenSSL does not.
             readelf -d ${{ matrix.artifact }} > linkage.txt
-            readelf --dyn-syms --wide ${{ matrix.artifact }} >> linkage.txt
+            readelf --dyn-syms --wide ${{ matrix.artifact }} \
+              | grep -vE ' WEAK +DEFAULT +UND OPENSSL_memory_(alloc|free|get_size|realloc)$' >> linkage.txt
             if grep -E 'NEEDED.*(libcrypto|libssl|libaws)| (OPENSSL|EVP|CRYPTO|SSL)_' linkage.txt; then exit 1; fi
             rm linkage.txt
 

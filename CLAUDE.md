@@ -430,9 +430,12 @@ appears in `Cargo.lock` only as an inactive optional dependency of rustls-webpki
 - **The static AWS-LC is built from the crate.** `.cargo/config.toml` forces
   `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_STATIC=1`, and CI fails an artifact that needs a libcrypto,
   libssl or libaws library or has an unprefixed `OPENSSL_`/`EVP_`/`CRYPTO_`/`SSL_` symbol (AWS-LC's
-  own are prefixed). aws-lc-sys uses its cc builder (no CMake) on all six triples. AWS-LC allocates and
-  frees through its own `OPENSSL_malloc`/`OPENSSL_free` on libc malloc, so nothing crosses the
-  jemalloc boundary below.
+  own are prefixed). The check exempts AWS-LC's allocator hooks (`OPENSSL_memory_*`): on ELF they are
+  weak undefined references a host may define, and OpenSSL defines none of them. aws-lc-sys uses its
+  cc builder (no CMake) on all six triples, and prefers `TARGET_CC` to `CC_<target>`, so the
+  aarch64-gnu build compiles all C with the image's cross GCC. AWS-LC allocates and frees through its
+  own `OPENSSL_malloc`/`OPENSSL_free` on libc malloc (or on those hooks, when a host defines them), so
+  nothing crosses the jemalloc boundary below.
 - **mTLS accepts more signature algorithms than ring did**: ECDSA P-521, SHA-512 variants and
   ML-DSA, the aws-lc-rs defaults. The deferred chain check uses the same verifier, so it agrees.
 - The ticketer and session store stay per config (see the TlsConfigCache section), never on the
