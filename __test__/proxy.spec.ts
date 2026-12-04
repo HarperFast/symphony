@@ -12,8 +12,10 @@ import { SymphonyProxy } from '../ts/proxy.js';
 import {
 	generateSelfSignedCert,
 	getFreePort,
+	opensslOffersMlKem,
 	startEchoServer,
 	tcpRoundTrip,
+	tlsKeyExchange,
 	tlsRoundTrip,
 	tlsAlpn,
 	sleep,
@@ -65,6 +67,88 @@ describe('SymphonyProxy – TLS termination', () => {
 		await sleep(50);
 		const m = proxy.metrics();
 		assert.equal(m.activeConnections, 0);
+	});
+});
+
+describe('SymphonyProxy – key exchange groups', () => {
+	const cert = generateSelfSignedCert('localhost');
+	const noMlKem = !opensslOffersMlKem() && `OpenSSL ${process.versions.openssl} cannot offer X25519MLKEM768`;
+	const payload = Buffer.from('key-exchange');
+	let proxyPort: number;
+	let echo: Awaited<ReturnType<typeof startEchoServer>> | undefined;
+	let proxy: SymphonyProxy | undefined;
+
+	const connect = async (ecdhCurve?: string, maxVersion?: 'TLSv1.2') => {
+		const { echoed, protocol, keyExchange } = await tlsKeyExchange({
+			port: proxyPort,
+			servername: 'localhost',
+			caCert: cert.cert,
+			data: payload,
+			ecdhCurve,
+			maxVersion,
+		});
+		assert.deepEqual(echoed, payload);
+		return { protocol, group: keyExchange as { type?: string; name?: string } };
+	};
+
+	before(async () => {
+		echo = await startEchoServer();
+		proxyPort = await getFreePort();
+		proxy = new SymphonyProxy({
+			listeners: [{ host: '127.0.0.1', port: proxyPort }],
+			routes: [
+				{
+					sni: 'localhost',
+					upstreams: [{ kind: 'tcp', host: '127.0.0.1', port: echo.port }],
+					terminateTls: true,
+					cert: { certChain: cert.cert, privateKey: cert.key },
+				},
+			],
+		});
+		await proxy.start();
+	});
+
+	after(async () => {
+		await proxy?.stop();
+		await echo?.close();
+	});
+
+	// The client offers no other group, so completing the handshake means the server negotiated it.
+	it('negotiates X25519MLKEM768 with a client that offers only that group', { skip: noMlKem }, async () => {
+		const { protocol, group } = await connect('X25519MLKEM768');
+		assert.equal(protocol, 'TLSv1.3');
+		assert.ok(group.name === undefined || group.name === 'X25519MLKEM768', JSON.stringify(group));
+	});
+
+	it('negotiates X25519MLKEM768 with a client that ranks it above classical groups', { skip: noMlKem }, async () => {
+		const { group } = await connect('X25519MLKEM768:X25519:P-256');
+		// Node reports a classical group as ECDH.
+		assert.notEqual(group.type, 'ECDH', JSON.stringify(group));
+		assert.ok(group.name === undefined || group.name === 'X25519MLKEM768', JSON.stringify(group));
+	});
+
+	it('negotiates the classical group a client ranks above X25519MLKEM768', { skip: noMlKem }, async () => {
+		const { group } = await connect('X25519:X25519MLKEM768');
+		assert.equal(group.type, 'ECDH');
+		assert.equal(group.name, 'X25519');
+	});
+
+	for (const [curve, name] of [
+		['X25519', 'X25519'],
+		['P-256', 'prime256v1'],
+		['P-384', 'secp384r1'],
+	]) {
+		it(`negotiates ${curve} with a client that offers only that group`, async () => {
+			const { group } = await connect(curve);
+			assert.equal(group.type, 'ECDH');
+			assert.equal(group.name, name);
+		});
+	}
+
+	it('negotiates a classical group with a TLS 1.2 client', async () => {
+		const { protocol, group } = await connect(undefined, 'TLSv1.2');
+		assert.equal(protocol, 'TLSv1.2');
+		assert.equal(group.type, 'ECDH', JSON.stringify(group));
 	});
 });
 

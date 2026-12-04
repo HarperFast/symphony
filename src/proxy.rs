@@ -486,11 +486,10 @@ pub struct SymphonyProxyWrap {
 impl SymphonyProxyWrap {
 	#[napi(constructor)]
 	pub fn new(config: JsProxyConfig, emit_fn: JsFunction) -> Result<Self> {
-		// Install ring as the process-level CryptoProvider for rustls 0.23.
-		// When aws-lc-rs is also present as a transitive dep, rustls cannot
-		// auto-select — we must choose explicitly. The `let _ =` makes this
-		// idempotent (no-op if already installed by a previous call or test).
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		// A rustls builder that names no provider would otherwise auto-install the stock aws-lc-rs
+		// groups. Only the first install takes effect, and every later proxy installs the same one.
+		let _ =
+			rustls::crypto::CryptoProvider::clone(crate::tls::crypto_provider()).install_default();
 
 		// Initialise tracing subscriber (honours RUST_LOG). Idempotent.
 		let _ = tracing_subscriber::fmt()

@@ -1123,7 +1123,7 @@ pub(crate) fn emit(tsf: &ThreadsafeFunction<JsEvent>, event: JsEvent) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use std::io;
 	use std::pin::Pin;
@@ -1320,7 +1320,7 @@ mod tests {
 	async fn a_required_certificate_that_is_missing_is_counted_as_one() {
 		let kind = handshake_failure_kind(|io| {
 			tokio::spawn(async move {
-				let provider = Arc::new(rustls::crypto::ring::default_provider());
+				let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 				let config = rustls::ClientConfig::builder_with_provider(provider.clone())
 					.with_safe_default_protocol_versions()
 					.unwrap()
@@ -1352,7 +1352,7 @@ mod tests {
 				let key = rustls_pemfile::private_key(&mut &KEY_A[..])
 					.unwrap()
 					.unwrap();
-				let provider = Arc::new(rustls::crypto::ring::default_provider());
+				let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 				let config = rustls::ClientConfig::builder_with_provider(provider.clone())
 					.with_safe_default_protocol_versions()
 					.unwrap()
@@ -1391,7 +1391,7 @@ mod tests {
 		use crate::router::tests::{CERT_A, KEY_A};
 		use crate::tls::{CertSpec, TlsConfigCache};
 
-		let provider = Arc::new(rustls::crypto::ring::default_provider());
+		let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 		let cert = CertSpec {
 			cert_chain_pem: CERT_A.to_vec(),
 			private_key_pem: zeroize::Zeroizing::new(KEY_A.to_vec()),
@@ -1455,14 +1455,14 @@ mod tests {
 		}
 	}
 
-	fn client_config(
+	pub(crate) fn client_config(
 		versions: &[&'static rustls::SupportedProtocolVersion],
 		kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
 		offer: &[&[u8]],
 	) -> Arc<rustls::ClientConfig> {
 		let provider = Arc::new(rustls::crypto::CryptoProvider {
 			kx_groups,
-			..rustls::crypto::ring::default_provider()
+			..rustls::crypto::aws_lc_rs::default_provider()
 		});
 		let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
 			.with_protocol_versions(versions)
@@ -1509,8 +1509,8 @@ mod tests {
 		)
 	}
 
-	fn ring_kx() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
-		rustls::crypto::ring::default_provider().kx_groups
+	fn symphony_kx() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+		crate::tls::crypto_provider().kx_groups.clone()
 	}
 
 	#[tokio::test]
@@ -1524,7 +1524,7 @@ mod tests {
 				.config;
 			for version in [&TLS12, &TLS13] {
 				for offer in offers {
-					let client = client_config(&[version], ring_kx(), offer);
+					let client = client_config(&[version], symphony_kx(), offer);
 					let (predicted, negotiated, _) =
 						predict_and_negotiate(server.clone(), client).await;
 					assert_eq!(
@@ -1549,7 +1549,7 @@ mod tests {
 			.unwrap()
 			.config;
 		for version in [&TLS12, &TLS13] {
-			let client = client_config(&[version], ring_kx(), &[H1, H2]);
+			let client = client_config(&[version], symphony_kx(), &[H1, H2]);
 			predict_and_negotiate(server.clone(), client.clone()).await;
 			let (predicted, negotiated, kind) = predict_and_negotiate(server.clone(), client).await;
 			assert_eq!(kind, rustls::HandshakeKind::Resumed, "{version:?}");
@@ -1561,7 +1561,7 @@ mod tests {
 	/// ALPN from the second.
 	#[tokio::test]
 	async fn the_prediction_holds_across_a_hello_retry() {
-		use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+		use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519};
 		let (certs, key) = {
 			let spec = cert_spec();
 			(
@@ -1576,7 +1576,7 @@ mod tests {
 		let mut server =
 			rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::CryptoProvider {
 				kx_groups: vec![X25519],
-				..rustls::crypto::ring::default_provider()
+				..rustls::crypto::aws_lc_rs::default_provider()
 			}))
 			.with_safe_default_protocol_versions()
 			.unwrap()

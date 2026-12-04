@@ -118,13 +118,22 @@ MD5-weakness findings do not apply.*
 
 ## 4. TLS parameter attestation (planned)
 
-**Today.** Symphony terminates TLS with **rustls 0.23** using the **`ring`**
-CryptoProvider (`tls12` feature enabled), which negotiates **TLS 1.2 and TLS 1.3** with
-rustls's default cipher suites and key-exchange groups. Symphony does **not** currently
-expose configuration for minimum protocol version, cipher suites, or key-exchange
-groups, and does **not** report the negotiated parameters through its metrics API. The
-effective policy is "rustls defaults," which are modern and safe but are attested today
-only by pointing at the rustls/`ring` versions in the lockfile.
+**Today.** Symphony terminates TLS with **rustls 0.23** using the **`aws-lc-rs`**
+CryptoProvider (`tls12` feature enabled, not the FIPS build), which negotiates **TLS 1.2
+and TLS 1.3** with rustls's default cipher suites. The key-exchange groups are fixed in
+code (`KX_GROUPS` in `src/tls.rs`): the hybrid post-quantum **X25519MLKEM768** (TLS 1.3
+only), then **X25519**, **P-256** and **P-384**. rustls picks the first group in the
+client's preference order that is on this list, so a client that prefers X25519MLKEM768
+(current browsers, Node 22.20+ and 24.5+) gets a post-quantum key exchange. That covers key
+exchange on connections Symphony terminates only: authentication uses whatever
+certificates the operator configures, and passthrough routes negotiate with the
+upstream. mTLS client verification accepts aws-lc-rs's default signature algorithms,
+which add ECDSA P-521, SHA-512 variants and ML-DSA to what `ring` accepted. Symphony
+does **not** currently expose configuration for minimum protocol version, cipher
+suites, or key-exchange groups, and does **not** report the negotiated parameters
+through its metrics API. The cipher-suite policy is "rustls defaults," which are modern
+and safe but are attested today only by pointing at the rustls version the build
+resolved.
 
 **Why this matters for compliance.** **PCI DSS 12.3.3** requires customers to formally
 review, at least annually, the cryptographic cipher suites and protocols in use and
@@ -139,13 +148,16 @@ rather than the customer inferring them from dependency versions.
   an annual review as evidence.
 - Consider making **minimum TLS version** (and optionally a suite policy) configurable
   per listener, so operators can raise the floor to TLS 1.3 where their clients allow.
-- **FIPS 140-3:** rustls supports a FIPS-validated path via the **`aws-lc-rs`**
-  CryptoProvider. Keeping a provider swap cheap now (avoid hard-coding `ring`-only
-  assumptions in new code) preserves the option for government/regulated customers
-  later. Note the swap is not entirely free: Symphony currently calls into `ring`
-  explicitly in two non-negotiation spots — the TLS session `Ticketer` and the cert
-  dedup SHA-256 in `src/tls.rs` — plus JA3's `md-5`; those call sites would need to move
-  to the chosen provider's primitives as part of any FIPS build.
+- **FIPS 140-3:** rustls supports a FIPS-validated path through the same **`aws-lc-rs`**
+  CryptoProvider, via its `fips` feature (which builds `aws-lc-fips-sys` and needs CMake
+  and Go on every build target). Symphony reaches crypto only through that provider
+  (`tls::crypto_provider()`), so a FIPS build changes the provider's feature and drops
+  X25519 from its `KX_GROUPS` (rustls counts X25519MLKEM768, P-256 and P-384 as
+  approved, not X25519), not other call sites. Two hashes stay outside the provider.
+  JA3's `md-5` and JA4's `sha2` are fingerprint labels, not security functions. The
+  `sha2` SHA-256 in `tls::sha256` is security-relevant: it keys the `ServerConfig` cache
+  and compares mTLS CA bundles (`ca_sha256`), which decide which client verifier a route
+  keeps across a reload, so a FIPS build moves it to the provider's digest.
 
 None of item 4 is implemented yet; it is recorded here so the design stays open and so
 reviewers get a consistent answer about the current state versus the roadmap.

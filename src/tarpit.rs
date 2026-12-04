@@ -69,8 +69,11 @@ impl FailureHold {
 }
 
 fn random_unit() -> f64 {
-	ring::rand::generate::<[u8; 8]>(&ring::rand::SystemRandom::new())
-		.map(|bytes| (u64::from_le_bytes(bytes.expose()) >> 11) as f64 / (1u64 << 53) as f64)
+	let mut bytes = [0u8; 8];
+	crate::tls::crypto_provider()
+		.secure_random
+		.fill(&mut bytes)
+		.map(|()| (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64)
 		.unwrap_or(0.5)
 }
 

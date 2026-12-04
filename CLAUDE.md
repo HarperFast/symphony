@@ -86,7 +86,7 @@ TCP accept (SO_REUSEPORT per worker thread)
 | `src/thread_cpu.rs` | Worker-thread CPU per UDS slot: socket-owner discovery (`SO_PEERCRED` + `NSpid`), validated sampling, the smoothed balancer load |
 | `src/failover.rs` | Peer failover: policy parsing, per-(route, peer) cooldown, `decide`/`forward_to_peers`, the recovery probe + `routeHealth`, the spill controller + peer load poll |
 | `src/ingress.rs` | Failover ingress listener: `trustedSources` gate, the PROXY v2 reader, the load-query wire format |
-| `src/tls.rs` | rustls ServerConfig builder; SHA-256 deduplication cache |
+| `src/tls.rs` | The crypto provider and its key exchange groups; rustls ServerConfig builder; SHA-256 deduplication cache |
 | `src/mtls.rs` | SymphonyClientVerifier wrapping WebPkiClientVerifier; its deferred (post-handshake) chain check; client-cert rejection reasons |
 | `src/tarpit.rs` | Holding a connection whose client certificate was rejected: `FailureHold` (hold + jitter), `HeldSlot` (the `maxHeldConnections` cap), `hold_silently` |
 | `src/proxy_conn.rs` | Per-connection handler: the full 7-step flow |
@@ -409,7 +409,37 @@ Four properties keep that honest:
 
 Scope: the cache belongs to one proxy and lives as long as that `SymphonyProxy` does. A reload that only changes routes keeps it; anything that changes a listener signature — including an on-disk rotation of a listener `defaultCert`/mTLS CA, since `server.ts` computes `listenerSig` over the *resolved* listeners — recreates the proxy, and every route on that port starts over with fresh ticketers. Hoisting the cache to process scope would fix that (it is keyed on cert bytes, so it cannot leak a ticket across tenants) and is not done here.
 
-Two further things are deliberately *not* solved: rustls' ring `Ticketer` rotates keys on its own ~6h schedule (independent of reloads), and ticket keys are per-process, so during host-manager's overlapping-process upgrade window clients that land on the new process fall back to a full handshake until they hold one of its tickets. Both degrade to a full handshake, never to an error. `__test__/session-resumption.spec.ts` covers all of this end-to-end (TLS 1.2 and 1.3, reload, rotation, and suspended-route resolutions).
+Two further things are deliberately *not* solved: rustls' aws-lc-rs `Ticketer` rotates keys on its own ~6h schedule (independent of reloads), and ticket keys are per-process, so during host-manager's overlapping-process upgrade window clients that land on the new process fall back to a full handshake until they hold one of its tickets. Both degrade to a full handshake, never to an error. `__test__/session-resumption.spec.ts` covers all of this end-to-end (TLS 1.2 and 1.3, reload, rotation, and suspended-route resolutions).
+
+### One crypto provider: aws-lc-rs with X25519MLKEM768 (`tls::crypto_provider`)
+aws-lc-rs is the only crypto library linked, because it offers the hybrid post-quantum
+X25519MLKEM768 that current browsers and Node 22.20+/24.5+ send first (ring has no ML-KEM). `ring`
+appears in `Cargo.lock` only as an inactive optional dependency of rustls-webpki
+(`cargo tree -i ring --target all` prints nothing).
+
+- **Every builder names the provider.** `build_server_config` uses `builder_with_provider` and the
+  mTLS verifier `builder_with_provider`, rather than the process default, which only
+  `SymphonyProxyWrap::new` installs. Without that, `cargo test` would negotiate rustls's stock list
+  instead of `KX_GROUPS`. The same provider is still installed as the process default, so a builder
+  that names none does not auto-install the stock list.
+- **`KX_GROUPS` decides membership, not ranking.** rustls 0.23 takes the first group in the client's
+  order that is on the list (`server/hs.rs` `choose_suite_and_kx_group`), so a client that ranks X25519
+  above the hybrid gets X25519 (`the_client_order_decides_among_shared_groups`). The list is pinned
+  rather than rustls's default because that default changes between patch releases and the lockfile
+  is not committed. P-384 stays for clients that offer only it. X25519MLKEM768 is TLS 1.3 only.
+- **The static AWS-LC is built from the crate.** `.cargo/config.toml` forces
+  `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_STATIC=1`, and CI fails an artifact that needs a libcrypto,
+  libssl or libaws library or has an unprefixed `OPENSSL_`/`EVP_`/`CRYPTO_`/`SSL_` symbol (AWS-LC's
+  own are prefixed). The check exempts AWS-LC's allocator hooks (`OPENSSL_memory_*`): on ELF they are
+  weak undefined references a host may define, and OpenSSL defines none of them. aws-lc-sys uses its
+  cc builder (no CMake) on all six triples, and prefers `TARGET_CC` to `CC_<target>`, so the
+  aarch64-gnu build compiles all C with the image's cross GCC. AWS-LC allocates and frees through its
+  own `OPENSSL_malloc`/`OPENSSL_free` on libc malloc (or on those hooks, when a host defines them), so
+  nothing crosses the jemalloc boundary below.
+- **mTLS accepts more signature algorithms than ring did**: ECDSA P-521, SHA-512 variants and
+  ML-DSA, the aws-lc-rs defaults. The deferred chain check uses the same verifier, so it agrees.
+- The ticketer and session store stay per config (see the TlsConfigCache section), never on the
+  provider: a provider-wide ticketer would let one tenant's ticket resume on another's route.
 
 ### Send + Sync in napi classes
 napi `Buffer` contains raw pointers (`*mut napi_env__`, `*mut napi_ref__`) that are not `Sync`. The `SymphonyProxyWrap` struct must be `Send + Sync`. Solution: napi types (`Buffer`, `JsCertConfig`, etc.) are only used as constructor/method *parameters*, immediately converted to plain Rust (`Vec<u8>`, `ListenerTlsSpec`, etc.), and never stored in the struct. The struct only holds types that are provably `Send + Sync`.
@@ -491,7 +521,7 @@ without `Buffer`, like `JsProtectionConfig`, already have `#[test]` coverage) wi
 instead.
 
 - **`util.ts`** — self-signed cert generation via `openssl` (or a fallback baked-in cert if openssl is unavailable), free-port helper, echo servers, TLS/TCP round-trip helpers, a relay that slows a TLS handshake
-- **`proxy.spec.ts`** — TLS termination, wildcard SNI routing, `updateConfig` hot-swap, all-or-nothing `start()`, the default route
+- **`proxy.spec.ts`** — TLS termination, key exchange groups (the X25519MLKEM768 cases skip where the runtime's OpenSSL is older than 3.5), wildcard SNI routing, `updateConfig` hot-swap, all-or-nothing `start()`, the default route
 - **`protection.spec.ts`** — rate limit token bucket exhaustion, CIDR blocklist in `blockedIps()`, IPv4 clients of a `[::]` listener (skips where `net.ipv6.bindv6only=1`)
 - **`server.spec.ts`** — the `symphony-server` bin as real processes: reloads, cert-file watching, `status.json` ownership, and an older process standing down (short `SYMPHONY_STATUS_POLL_MS` / `SYMPHONY_SUPERSEDE_GRACE_MS`, test-only env overrides)
 - **`suspended.spec.ts`** — hold → resolve → proxy, hold → null → close, hold → timeout → drop
@@ -541,7 +571,7 @@ Tests bind on random high ports (`port: 0`) to avoid conflicts. Suspended-route 
 - **The half-close bound arms on the client half's `poll_shutdown` completing, not on the upstream's read EOF**: those are different instants, and only the first one means the FIN is out. A `TlsStream` accepts writes into rustls' unbounded buffer and drains them during shutdown, so a clock started at the EOF runs against a flush still in progress and truncates the tail for a slow client. `liveness::tests::a_pending_client_shutdown_does_not_arm_the_bound` pins the ordering. A *client* EOF shuts down the write half to the *upstream* and arms nothing — bounding that would cut a client that legitimately `shutdown(SHUT_WR)`s after its request and then waits on a slow upstream.
 - **Affinity bounds check**: after `updateConfig` shrinks the socket list, a stale affinity `socket_idx` may be out of bounds. `balancer.rs::pick()` always bounds-checks before using the affinity index and falls back to least-connections if out of range.
 - **`resolveConnection` with unknown ID**: a no-op, not an error. The connection has already timed out and been dropped by the time JS calls this with a stale ID.
-- **`ring` vs `md-5`**: `ring 0.17` removed MD5 support. JA3 fingerprints use `md-5 0.10` (RustCrypto). SHA-256 for cert deduplication still uses `ring::digest::SHA256` (ring is a direct dep for this).
+- **`md-5` and `sha2`**: JA3 is defined over MD5, which aws-lc-rs does not offer, so JA3 uses `md-5 0.10` (RustCrypto), and JA4 uses `sha2`; both are fingerprint labels. `tls::sha256` (`sha2` too) is not: it keys the TlsConfigCache and compares mTLS CA bundles (`ca_sha256`), so it decides which client verifier a route keeps, and a FIPS build would move it to the provider. The tarpit jitter draws from the provider's `secure_random`.
 - **musl RLIMIT_NOFILE**: musl hard limit is often 1048576. symphony logs a warning at startup if the requested limit exceeds the hard limit and uses the hard limit instead.
 - **napi async methods must not take `&mut self`**: use `Mutex<>` for fields that need mutation after construction (currently `shutdown_tx: Mutex<Option<(broadcast::Sender<()>, watch::Sender<()>)>>`).
 - **`JsUpstream` is a flat struct**: the TypeScript `Upstream` discriminated union is mapped to a single flat `JsUpstream { kind, host?, port?, path?, ipAffinity?, ipAffinityTtlMs? }` struct on the Rust side to avoid napi union complexity. Fields not relevant to a given `kind` will be `None`.
