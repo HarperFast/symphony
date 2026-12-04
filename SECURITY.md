@@ -153,9 +153,11 @@ rather than the customer inferring them from dependency versions.
   and Go on every build target). Symphony reaches crypto only through that provider
   (`tls::crypto_provider()`), so a FIPS build changes the provider's feature and drops
   X25519 from its `KX_GROUPS` (rustls counts X25519MLKEM768, P-256 and P-384 as
-  approved, not X25519), not other call sites. The remaining non-provider hashes —
-  JA3's `md-5`, and `sha2` for JA4 and the cert-dedup cache key — are identity labels,
-  not security functions.
+  approved, not X25519), not other call sites. Two hashes stay outside the provider.
+  JA3's `md-5` and JA4's `sha2` are fingerprint labels, not security functions. The
+  `sha2` SHA-256 in `tls::sha256` is security-relevant: it keys the `ServerConfig` cache
+  and compares mTLS CA bundles (`ca_sha256`), which decide which client verifier a route
+  keeps across a reload, so a FIPS build moves it to the provider's digest.
 
 None of item 4 is implemented yet; it is recorded here so the design stays open and so
 reviewers get a consistent answer about the current state versus the roadmap.

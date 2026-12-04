@@ -429,7 +429,8 @@ appears in `Cargo.lock` only as an inactive optional dependency of rustls-webpki
   is not committed. P-384 stays for clients that offer only it. X25519MLKEM768 is TLS 1.3 only.
 - **The static AWS-LC is built from the crate.** `.cargo/config.toml` forces
   `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_STATIC=1`, and CI fails an artifact that needs a libcrypto,
-  libssl or libaws library or imports or exports an OpenSSL symbol. aws-lc-sys uses its cc builder (no CMake) on all six triples. AWS-LC allocates and
+  libssl or libaws library or has an unprefixed `OPENSSL_`/`EVP_`/`CRYPTO_`/`SSL_` symbol (AWS-LC's
+  own are prefixed). aws-lc-sys uses its cc builder (no CMake) on all six triples. AWS-LC allocates and
   frees through its own `OPENSSL_malloc`/`OPENSSL_free` on libc malloc, so nothing crosses the
   jemalloc boundary below.
 - **mTLS accepts more signature algorithms than ring did**: ECDSA P-521, SHA-512 variants and
@@ -567,7 +568,7 @@ Tests bind on random high ports (`port: 0`) to avoid conflicts. Suspended-route 
 - **The half-close bound arms on the client half's `poll_shutdown` completing, not on the upstream's read EOF**: those are different instants, and only the first one means the FIN is out. A `TlsStream` accepts writes into rustls' unbounded buffer and drains them during shutdown, so a clock started at the EOF runs against a flush still in progress and truncates the tail for a slow client. `liveness::tests::a_pending_client_shutdown_does_not_arm_the_bound` pins the ordering. A *client* EOF shuts down the write half to the *upstream* and arms nothing — bounding that would cut a client that legitimately `shutdown(SHUT_WR)`s after its request and then waits on a slow upstream.
 - **Affinity bounds check**: after `updateConfig` shrinks the socket list, a stale affinity `socket_idx` may be out of bounds. `balancer.rs::pick()` always bounds-checks before using the affinity index and falls back to least-connections if out of range.
 - **`resolveConnection` with unknown ID**: a no-op, not an error. The connection has already timed out and been dropped by the time JS calls this with a stale ID.
-- **`md-5` and `sha2`**: JA3 is defined over MD5, which aws-lc-rs does not offer, so JA3 uses `md-5 0.10` (RustCrypto). JA4 and the TlsConfigCache key use `sha2`, and the tarpit jitter draws from the provider's `secure_random`, so the rustls provider is the only crypto dependency. None of these is a security function.
+- **`md-5` and `sha2`**: JA3 is defined over MD5, which aws-lc-rs does not offer, so JA3 uses `md-5 0.10` (RustCrypto), and JA4 uses `sha2`; both are fingerprint labels. `tls::sha256` (`sha2` too) is not: it keys the TlsConfigCache and compares mTLS CA bundles (`ca_sha256`), so it decides which client verifier a route keeps, and a FIPS build would move it to the provider. The tarpit jitter draws from the provider's `secure_random`.
 - **musl RLIMIT_NOFILE**: musl hard limit is often 1048576. symphony logs a warning at startup if the requested limit exceeds the hard limit and uses the hard limit instead.
 - **napi async methods must not take `&mut self`**: use `Mutex<>` for fields that need mutation after construction (currently `shutdown_tx: Mutex<Option<(broadcast::Sender<()>, watch::Sender<()>)>>`).
 - **`JsUpstream` is a flat struct**: the TypeScript `Upstream` discriminated union is mapped to a single flat `JsUpstream { kind, host?, port?, path?, ipAffinity?, ipAffinityTtlMs? }` struct on the Rust side to avoid napi union complexity. Fields not relevant to a given `kind` will be `None`.

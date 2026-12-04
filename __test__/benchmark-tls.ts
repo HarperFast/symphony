@@ -107,7 +107,7 @@ function echo(socket: tls.TLSSocket, bytes: number): Promise<void> {
 		let sent = 0;
 		let received = 0;
 		const settle = (error?: Error) => {
-			socket.off('data', onData).off('error', settle).off('close', onClose);
+			socket.off('data', onData).off('error', settle).off('close', onClose).off('drain', pump);
 			if (error) reject(error);
 			else resolve();
 		};
@@ -126,6 +126,10 @@ function echo(socket: tls.TLSSocket, bytes: number): Promise<void> {
 		pump();
 	});
 }
+
+/** A child whose parent is gone exits rather than keep running. */
+const tell = (message: unknown, then: () => void = () => {}) =>
+	process.send!(message, (error: Error | null) => (error ? process.exit(1) : then()));
 
 interface Report {
 	completed: number;
@@ -169,18 +173,23 @@ async function runClient(): Promise<void> {
 		report.completed++;
 		report.bytes += bulkBytes;
 	};
-	if (bulkSockets.length) report.label = `suite=${bulkSockets[0].getCipher().standardName}`;
+	if (arm.bulk) {
+		if (bulkSockets[0].destroyed) throw new Error('the first bulk connection closed after its warm-up');
+		report.label = `suite=${bulkSockets[0].getCipher().standardName}`;
+	}
 	const go = new Promise<void>((resolve) => process.once('message', () => resolve()));
-	process.send!('ready');
+	tell('ready');
 	await go;
 	if (arm.bulk) await Promise.all(bulkSockets.map(echoLane));
 	else await Promise.all(Array.from({ length: concurrency }, handshakeLane));
-	process.send!(report, () => process.exit(0));
+	tell(report, () => process.exit(0));
 }
 
 /** Its `process.cpuUsage()` includes the proxy's native worker threads. */
 async function runProxy(): Promise<void> {
 	const { cert, key, upstreamPath, workers } = JSON.parse(process.argv[3]);
+	let stopProxy = async () => {};
+	process.once('disconnect', () => void stopProxy().finally(() => process.exit(1)));
 	const port = await getFreePort();
 	const proxy = new SymphonyProxy({
 		workerThreads: workers,
@@ -195,13 +204,13 @@ async function runProxy(): Promise<void> {
 			},
 		],
 	});
-	process.once('disconnect', () => void proxy.stop().finally(() => process.exit(1)));
+	stopProxy = () => proxy.stop();
 	await proxy.start();
 	process.on('message', (message) => {
-		if (message === 'cpu') process.send!(process.cpuUsage());
+		if (message === 'cpu') tell(process.cpuUsage());
 		else void proxy.stop().then(() => process.exit(0));
 	});
-	process.send!({ port });
+	tell({ port });
 }
 
 const nextMessage = <T>(child: ChildProcess, timeoutMs?: number): Promise<T> =>
