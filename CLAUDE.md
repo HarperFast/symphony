@@ -425,8 +425,8 @@ appears in `Cargo.lock` only as an inactive optional dependency of rustls-webpki
 - **`KX_GROUPS` decides membership, not ranking.** rustls 0.23 takes the first group in the client's
   order that is on the list (`server/hs.rs` `choose_suite_and_kx_group`), so a client that ranks X25519
   above the hybrid gets X25519 (`the_client_order_decides_among_shared_groups`). The list is pinned
-  rather than rustls's default because that default changes between patch releases and the lockfile
-  is not committed. P-384 stays for clients that offer only it. X25519MLKEM768 is TLS 1.3 only.
+  rather than rustls's default because that default changes between patch releases, which a lock
+  update can pull in. P-384 stays for clients that offer only it. X25519MLKEM768 is TLS 1.3 only.
 - **The static AWS-LC is built from the crate.** `.cargo/config.toml` forces
   `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_STATIC=1`, and CI fails an artifact that needs a libcrypto,
   libssl or libaws library or has an unprefixed `OPENSSL_`/`EVP_`/`CRYPTO_`/`SSL_` symbol (AWS-LC's
@@ -462,7 +462,7 @@ glibc keeps a fan-out node's peak footprint after its connections close: freed c
 - All counter decrements use RAII guards (`BalancerGuard`, `ActiveGuard`). Never decrement in a finally-style chain.
 - `Relaxed` ordering for per-connection counters (active, accepted, errors). `AcqRel` only where cross-thread ordering is required — each such site has a comment explaining why.
 - Error type: `SymphonyError` → `napi::Error` via `From`. No `unwrap()` on paths reachable from JS.
-- `#![deny(clippy::all)]` is set in `lib.rs`. Fix clippy warnings before committing; run `cargo clippy --all-targets` as listed in Testing.
+- `#![deny(clippy::all)]` is set in `lib.rs`. Fix clippy warnings before committing; run `cargo clippy --locked --all-targets` as listed in Testing.
 
 ---
 
@@ -549,14 +549,19 @@ npm test
 Cargo manifests or lockfiles, or Rust toolchain/formatter configuration (`rust-toolchain.toml`,
 `rustfmt.toml`), run these Rust CI checks before pushing:
 ```bash
-cargo test
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets
 cargo fmt --check
 ```
 
+`Cargo.lock` is committed and enforced in CI and the release workflow (`--locked` on direct `cargo`
+commands, and `cargo fetch --locked` before `npm run build` because `napi build` runs an unlocked
+`cargo metadata` first). After any `Cargo.toml` edit — including a release version bump — update
+`Cargo.lock` (for a version bump, `cargo update --workspace`) and commit it in the same change.
+
 CI runs these Rust checks on Linux (`ubuntu-latest`), and its result is authoritative. On macOS,
-the Linux-only `#[cfg(target_os = "linux")]` branches are not compiled. Run `cargo test`
-and `cargo clippy --all-targets` in a Linux environment before pushing from macOS. The [README Cross-compilation section](README.md#cross-compilation) documents the Linux Docker images.
+the Linux-only `#[cfg(target_os = "linux")]` branches are not compiled. Run `cargo test --locked`
+and `cargo clippy --locked --all-targets` in a Linux environment before pushing from macOS. The [README Cross-compilation section](README.md#cross-compilation) documents the Linux Docker images.
 `cargo fmt --check` can run on either platform.
 
 Tests bind on random high ports (`port: 0`) to avoid conflicts. Suspended-route tests use short `suspendTimeoutMs` (200ms) to keep the suite fast.
