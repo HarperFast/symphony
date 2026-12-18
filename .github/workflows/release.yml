@@ -166,6 +166,14 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
+      # Trusted publishing needs npm 11.5.1 or later; fail here rather than at the first publish.
+      - name: Check npm supports trusted publishing
+        run: |
+          node -e "
+            const [maj, min, pat] = require('child_process').execSync('npm --version').toString().trim().split('.').map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) throw new Error('npm ' + [maj, min, pat].join('.') + ' is older than 11.5.1');
+          "
+
       - name: Install dependencies
         run: npm install --ignore-scripts
 
@@ -206,15 +214,14 @@ jobs:
             console.log('optionalDependencies:', JSON.stringify(pkg.optionalDependencies, null, 2));
           "
 
+      # Trusted publishing: npm exchanges this job's OIDC token (id-token: write) for a short-lived publish
+      # token, so no NPM_TOKEN secret is used. Each package names this repo and release.yml as its trusted
+      # publisher on npmjs.com, and provenance is attached automatically.
       - name: Publish platform packages
         run: |
           for dir in npm/*/; do
-            npm publish "$dir" --provenance --access public
+            npm publish "$dir" --access public
           done
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish main package
-        run: npm publish --provenance --access public --ignore-scripts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --ignore-scripts
