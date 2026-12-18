@@ -166,14 +166,6 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      # Trusted publishing needs npm 11.5.1 or later; fail here rather than at the first publish.
-      - name: Check npm supports trusted publishing
-        run: |
-          node -e "
-            const [maj, min, pat] = require('child_process').execSync('npm --version').toString().trim().split('.').map(Number);
-            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) throw new Error('npm ' + [maj, min, pat].join('.') + ' is older than 11.5.1');
-          "
-
       - name: Install dependencies
         run: npm install --ignore-scripts
 
