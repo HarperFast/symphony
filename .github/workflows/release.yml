@@ -216,12 +216,12 @@ jobs:
 
       # Trusted publishing: npm exchanges this job's OIDC token (id-token: write) for a short-lived publish
       # token, so no NPM_TOKEN secret is used. Each package names this repo and release.yml as its trusted
-      # publisher on npmjs.com, and provenance is attached automatically.
+      # publisher on npmjs.com.
       - name: Publish platform packages
         run: |
           for dir in npm/*/; do
-            npm publish "$dir" --access public
+            npm publish "$dir" --provenance --access public
           done
 
       - name: Publish main package
-        run: npm publish --access public --ignore-scripts
+        run: npm publish --provenance --access public --ignore-scripts
