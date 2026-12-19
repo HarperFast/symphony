@@ -206,15 +206,27 @@ jobs:
             console.log('optionalDependencies:', JSON.stringify(pkg.optionalDependencies, null, 2));
           "
 
+      # Trusted publishing: npm exchanges this job's OIDC token (id-token: write) for a short-lived publish
+      # token, so no NPM_TOKEN secret is used. Each package names this repo and release.yml as its trusted
+      # publisher on npmjs.com.
+      # Authorization is per package, so a missing trusted-publisher entry fails partway through. Skipping
+      # versions already on the registry lets a re-run finish the release instead of failing with E403.
       - name: Publish platform packages
         run: |
           for dir in npm/*/; do
+            spec="$(jq -r '.name + "@" + .version' "${dir}package.json")"
+            if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then
+              echo "$spec is already published, skipping"
+              continue
+            fi
             npm publish "$dir" --provenance --access public
           done
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish main package
-        run: npm publish --provenance --access public --ignore-scripts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          spec="$(jq -r '.name + "@" + .version' package.json)"
+          if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then
+            echo "$spec is already published, skipping"
+            exit 0
+          fi
+          npm publish --provenance --access public --ignore-scripts
