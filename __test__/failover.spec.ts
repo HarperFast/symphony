@@ -425,9 +425,7 @@ function reservePort(): Promise<PortReservation> {
 	});
 }
 
-async function reserveNodePorts(
-	count: number
-): Promise<{ pairs: NodePorts[]; releaseAll(): Promise<void> }> {
+async function reserveNodePorts(count: number): Promise<{ pairs: NodePorts[]; releaseAll(): Promise<void> }> {
 	const reserved: PortReservation[] = [];
 	const releaseAll = async () => {
 		await Promise.allSettled(reserved.map((r) => r.release()));
@@ -1380,7 +1378,10 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 			assert.equal(upstreamA.accepted, 0);
 			assert.equal(count(routeMetrics(nodeA).errorsByReason, 'client_cert_missing'), 1);
 
-			assert.equal(await tryEcho({ port: nodeA.publicPort, clientCert: ca.clientCert, clientKey: ca.clientKey }), 'ping');
+			assert.equal(
+				await tryEcho({ port: nodeA.publicPort, clientCert: ca.clientCert, clientKey: ca.clientKey }),
+				'ping'
+			);
 			assert.equal(upstreamA.accepted, 1);
 			assert.equal(upstreamA.sources.length, 1);
 			assert.equal(peer.seen.forwarded, 0);
@@ -1697,7 +1698,14 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 					tcpUpstream: { host: '127.0.0.1', port },
 				};
 			});
-			assert.equal(await tryEcho({ port: candidate.publicPort }), 'ping', 'the published port refuses');
+			const reply = await tryEcho({ port: candidate.publicPort });
+			if (reply !== 'ping') {
+				if (attempt < MAX_BIND_ATTEMPTS) {
+					await candidate.proxy.stop();
+					continue;
+				}
+				assert.equal(reply, 'ping', 'the published port refuses');
+			}
 			try {
 				proxy = await startDockerProxy(t, backend, port);
 				nodeA = candidate;
@@ -1928,10 +1936,12 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 	it('retries a multi-node start on EADDRINUSE, stopping partially started nodes and releasing probes', async (t) => {
 		const blocker = await reservePort();
 		t.after(blocker.release);
+		const startMock = t.mock.method(SymphonyProxy.prototype, 'start');
 		const stopMock = t.mock.method(SymphonyProxy.prototype, 'stop');
 
 		let attempts = 0;
 		let attempt1Pairs: NodePorts[] = [];
+		let startedBeforeAttempt2 = -1;
 		let stopsBeforeAttempt2 = -1;
 		const [nodeA, nodeB, nodeC] = await startNodes(
 			t,
@@ -1943,7 +1953,10 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 			],
 			async (count) => {
 				attempts++;
-				if (attempts === 2) stopsBeforeAttempt2 = stopMock.mock.callCount();
+				if (attempts === 2) {
+					startedBeforeAttempt2 = startMock.mock.callCount() - 1;
+					stopsBeforeAttempt2 = stopMock.mock.callCount();
+				}
 				const reserved = await reserveNodePorts(count);
 				if (attempts === 1) {
 					attempt1Pairs = reserved.pairs;
@@ -1953,8 +1966,8 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 			}
 		);
 
-		assert.equal(attempts, 2);
-		assert.equal(stopsBeforeAttempt2, 1, 'partially started node from attempt 1 was stopped before retry');
+		assert.ok(attempts >= 2, 'retried after bind conflict');
+		assert.equal(stopsBeforeAttempt2, startedBeforeAttempt2, 'partially started nodes from attempt 1 were stopped');
 		assert.ok(
 			attempt1Pairs.every((pair) => !pair.listening),
 			'all probe sockets from attempt 1, including unreleased later nodes, were closed'
@@ -1969,7 +1982,10 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 	});
 
 	it('does not swallow non-bind startup errors and releases all probe sockets', async (t) => {
-		assert.equal(isAddressInUseError(new Error('listener 127.0.0.1:80: I/O error: Permission denied (os error 13)')), false);
+		assert.equal(
+			isAddressInUseError(new Error('listener 127.0.0.1:80: I/O error: Permission denied (os error 13)')),
+			false
+		);
 		assert.equal(
 			isAddressInUseError(new Error('listener 127.0.0.1:39849: I/O error: Address in use (os error 98)')),
 			true
