@@ -204,7 +204,7 @@ async function startClosingUpstream(socketPath: string, closeAfterMs = 0) {
  * What Docker's userland proxy does on a published port: accepts first, then dials the container, and
  * on a refused dial closes with the client's bytes unread.
  */
-async function startDockerProxy(t: TestContext, port: number, backendPath: string) {
+async function startDockerProxy(t: TestContext, backendPath: string, port = 0) {
 	let accepted = 0;
 	const server = net.createServer({ pauseOnConnect: true }, (client) => {
 		accepted++;
@@ -218,9 +218,15 @@ async function startDockerProxy(t: TestContext, port: number, backendPath: strin
 		backend.on('error', () => client.destroy());
 		client.once('close', () => backend.destroy());
 	});
-	await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(port, '127.0.0.1', () => {
+			server.off('error', reject);
+			resolve();
+		});
+	});
 	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-	return { accepted: () => accepted };
+	return { port: (server.address() as net.AddressInfo).port, accepted: () => accepted };
 }
 
 /** A socket file with nothing listening on it, as a stopped container leaves behind. */
@@ -380,10 +386,73 @@ interface Node {
 	failoverRoute(overrides?: Partial<FailoverConfig>): RouteConfig;
 }
 
-async function allocatePorts(count: number): Promise<{ publicPort: number; ingressPort: number }[]> {
-	const ports = [];
-	for (let i = 0; i < count; i++) ports.push({ publicPort: await getFreePort(), ingressPort: await getFreePort() });
-	return ports;
+interface PortReservation {
+	port: number;
+	release(): Promise<void>;
+}
+
+interface NodePorts {
+	publicPort: number;
+	ingressPort: number;
+	release(): Promise<void>;
+}
+
+const MAX_BIND_ATTEMPTS = 5;
+
+function reservePort(): Promise<PortReservation> {
+	return new Promise((resolve, reject) => {
+		const server = net.createServer((socket) => socket.destroy());
+		let closing: Promise<void> | null = null;
+		const release = () => {
+			if (!closing) {
+				closing = new Promise<void>((res) => server.close(() => res()));
+			}
+			return closing;
+		};
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', () => {
+			server.off('error', reject);
+			resolve({ port: (server.address() as net.AddressInfo).port, release });
+		});
+	});
+}
+
+/**
+ * Reserves `count * 2` distinct ports simultaneously, keeping all probe sockets bound until each
+ * node releases its pair immediately before `proxy.start()`.
+ */
+async function reserveNodePorts(
+	count: number
+): Promise<{ pairs: NodePorts[]; releaseAll(): Promise<void> }> {
+	const reserved: PortReservation[] = [];
+	const releaseAll = async () => {
+		await Promise.allSettled(reserved.map((r) => r.release()));
+	};
+	try {
+		for (let i = 0; i < count * 2; i++) reserved.push(await reservePort());
+	} catch (err) {
+		await releaseAll();
+		throw err;
+	}
+	const pairs: NodePorts[] = [];
+	for (let i = 0; i < count; i++) {
+		const pub = reserved[i * 2];
+		const ing = reserved[i * 2 + 1];
+		pairs.push({
+			publicPort: pub.port,
+			ingressPort: ing.port,
+			release: async () => {
+				await Promise.all([pub.release(), ing.release()]);
+			},
+		});
+	}
+	return { pairs, releaseAll };
+}
+
+function isAddressInUseError(err: unknown): boolean {
+	if (!(err instanceof Error)) return false;
+	if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') return true;
+	return /^listener .*: .*(?:address (?:already )?in use|\(os error (?:98|48)\))/i.test(err.message);
 }
 
 async function startSlowRelay(t: TestContext, port: number, delayMs: number): Promise<number> {
@@ -392,11 +461,7 @@ async function startSlowRelay(t: TestContext, port: number, delayMs: number): Pr
 	return relay.port;
 }
 
-async function startNode(
-	t: TestContext,
-	ports: { publicPort: number; ingressPort: number },
-	opts: NodeOptions = {}
-): Promise<Node> {
+async function bindNode(ports: NodePorts, opts: NodeOptions = {}): Promise<Node> {
 	const socketPath = opts.socketPath ?? opts.upstream?.socketPath ?? path.join(socketDir, `node-${++socketSeq}.sock`);
 	const thread = opts.upstream && { pid: opts.upstream.pid, tid: opts.upstream.pid };
 	const failoverRoute = (overrides: Partial<FailoverConfig> = {}): RouteConfig => ({
@@ -430,9 +495,46 @@ async function startNode(
 		],
 		routes: opts.routes ?? [failoverRoute()],
 	});
+	await ports.release();
 	await proxy.start();
-	t.after(() => proxy.stop());
-	return { ...ports, socketPath, proxy, failoverRoute };
+	return { publicPort: ports.publicPort, ingressPort: ports.ingressPort, socketPath, proxy, failoverRoute };
+}
+
+/**
+ * Starts `count` nodes as one atomic group: probe sockets stay held until each node's `start()`,
+ * and any bind-conflict failure stops partially started nodes, releases all probes, and retries
+ * with fresh ports so mutually peering nodes stay consistent.
+ */
+async function startNodes(
+	t: TestContext,
+	count: number,
+	build: (ports: NodePorts[]) => NodeOptions[] | Promise<NodeOptions[]>,
+	reserve: (n: number) => Promise<{ pairs: NodePorts[]; releaseAll(): Promise<void> }> = reserveNodePorts
+): Promise<Node[]> {
+	for (let attempt = 1; ; attempt++) {
+		const { pairs, releaseAll } = await reserve(count);
+		const started: Node[] = [];
+		try {
+			const specs = await build(pairs);
+			assert.equal(specs.length, count, 'startNodes spec count mismatch');
+			for (let i = 0; i < count; i++) {
+				started.push(await bindNode(pairs[i], specs[i]));
+			}
+			t.after(() => Promise.all(started.map((node) => node.proxy.stop())));
+			return started;
+		} catch (err) {
+			await Promise.allSettled([releaseAll(), ...started.map((node) => node.proxy.stop())]);
+			if (attempt >= MAX_BIND_ATTEMPTS || !isAddressInUseError(err)) throw err;
+		}
+	}
+}
+
+async function startNode(
+	t: TestContext,
+	opts: NodeOptions | (() => NodeOptions | Promise<NodeOptions>) = {}
+): Promise<Node> {
+	const [node] = await startNodes(t, 1, async () => [typeof opts === 'function' ? await opts() : opts]);
+	return node;
 }
 
 /** The echoed reply, or null when the connection failed or closed without echoing. */
@@ -535,14 +637,15 @@ function connectRaw(port: number): Promise<net.Socket> {
 
 describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, () => {
 	it('forwards to a peer while the local upstream is absent, and the peer sees the real client', async (t) => {
-		const [a, b] = await allocatePorts(2);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort] });
-		const nodeB = await startNode(t, b, { peers: [a.ingressPort] });
+		const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+			{ peers: [b.ingressPort] },
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamB.close());
 
 		await markDown(nodeA);
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.deepEqual(upstreamB.sources, [CLIENT_ADDRESS]);
 
 		const failover = routeMetrics(nodeA).failover!;
@@ -555,29 +658,30 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 		'forwards to a peer while a TCP upstream is unreachable',
 		{ skip: process.platform !== 'linux' && 'needs Linux to make a TCP connect fail as unreachable' },
 		async (t) => {
-			const [a, b] = await allocatePorts(2);
-			const nodeA = await startNode(t, a, {
-				routes: [
-					{
-						sni: SNI,
-						upstreams: [{ kind: 'tcp', host: '255.255.255.255', port: 9 }],
-						terminateTls: false,
-						failover: {
-							peers: [{ host: '127.0.0.1', port: b.ingressPort }],
-							probeIntervalMs: 50,
-							peerCooldownMs: { min: 200, max: 1000 },
+			const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+				{
+					routes: [
+						{
+							sni: SNI,
+							upstreams: [{ kind: 'tcp', host: '255.255.255.255', port: 9 }],
+							terminateTls: false,
+							failover: {
+								peers: [{ host: '127.0.0.1', port: b.ingressPort }],
+								probeIntervalMs: 50,
+								peerCooldownMs: { min: 200, max: 1000 },
+							},
 						},
-					},
-				],
-			});
-			const nodeB = await startNode(t, b, { peers: [a.ingressPort] });
+					],
+				},
+				{ peers: [a.ingressPort] },
+			]);
 			const upstreamB = await startUdsUpstream(nodeB.socketPath);
 			t.after(() => upstreamB.close());
 
 			const down = routeHealth(nodeA.proxy, 'down');
-			assert.equal(await tryEcho({ port: a.publicPort }), 'ping', 'the connection that finds out');
+			assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping', 'the connection that finds out');
 			await down;
-			assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+			assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 			assert.deepEqual(upstreamB.sources, [CLIENT_ADDRESS, CLIENT_ADDRESS]);
 
 			const route = routeMetrics(nodeA);
@@ -589,9 +693,10 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 	);
 
 	it('returns new connections to the local upstream once the probe sees it back', async (t) => {
-		const [a, b] = await allocatePorts(2);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort] });
-		const nodeB = await startNode(t, b, { peers: [a.ingressPort] });
+		const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+			{ peers: [b.ingressPort] },
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamB.close());
 		await markDown(nodeA);
@@ -600,35 +705,34 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
 		await up;
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamA.sources.length, 1, 'served locally');
 		assert.equal(upstreamB.sources.length, 0);
 		assert.equal(routeMetrics(nodeA).failover!.localUp, true);
 	});
 
 	it('drain forwards while the local upstream is up', async (t) => {
-		const [a, b] = await allocatePorts(2);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort], drain: true });
-		const nodeB = await startNode(t, b, { peers: [a.ingressPort] });
+		const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+			{ peers: [b.ingressPort], drain: true },
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamA.close());
 		t.after(() => upstreamB.close());
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamA.sources.length, 0);
 		assert.equal(upstreamB.sources.length, 1);
 	});
 
 	it('a draining route serves a connection locally when no peer takes it', async (t) => {
-		const [a] = await allocatePorts(1);
-		const deadPort = await getFreePort();
-		const nodeA = await startNode(t, a, { peers: [deadPort], drain: true });
+		const nodeA = await startNode(t, async () => ({ peers: [await getFreePort()], drain: true }));
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping', 'the peer refused; served locally');
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping', 'the peer is cooling down; served locally');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping', 'the peer refused; served locally');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping', 'the peer is cooling down; served locally');
 		assert.deepEqual(upstreamA.sources, [CLIENT_ADDRESS, CLIENT_ADDRESS]);
 		const failover = routeMetrics(nodeA).failover!;
 		assert.equal(failover.localFallbacks, 2);
@@ -637,17 +741,17 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 	});
 
 	it('a peer that refuses the TCP connection is skipped for the next one', async (t) => {
-		const [a, c] = await allocatePorts(2);
-		const deadPort = await getFreePort();
-		const nodeA = await startNode(t, a, { peers: [deadPort, c.ingressPort] });
-		const nodeC = await startNode(t, c, { peers: [a.ingressPort] });
+		const [nodeA, nodeC] = await startNodes(t, 2, async ([a, c]) => [
+			{ peers: [await getFreePort(), c.ingressPort] },
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamC = await startUdsUpstream(nodeC.socketPath);
 		t.after(() => upstreamC.close());
 		await markDown(nodeA);
 
 		// Round-robin starts each connection at a different peer, so one of the two begins at the dead one.
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamC.sources.length, 2);
 		const [dead, live] = routeMetrics(nodeA).failover!.peers;
 		assert.equal(count(dead.failuresByReason, 'refused'), 1);
@@ -656,17 +760,18 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 	});
 
 	it('a peer whose own upstream is down closes with no bytes and the hello is replayed to the next', async (t) => {
-		const [a, b, c] = await allocatePorts(3);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort, c.ingressPort] });
-		const nodeB = await startNode(t, b, { peers: [a.ingressPort] });
-		const nodeC = await startNode(t, c, { peers: [a.ingressPort] });
+		const [nodeA, nodeB, nodeC] = await startNodes(t, 3, ([a, b, c]) => [
+			{ peers: [b.ingressPort, c.ingressPort] },
+			{ peers: [a.ingressPort] },
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamC = await startUdsUpstream(nodeC.socketPath);
 		t.after(() => upstreamC.close());
 		await markDown(nodeA);
 		await markDown(nodeB);
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamC.sources.length, 2);
 		const failover = routeMetrics(nodeA).failover!;
 		assert.equal(count(failover.peers[0].failuresByReason, 'zero_byte_close'), 1);
@@ -675,46 +780,48 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 	});
 
 	it('a peer with no route for the name closes before the handshake instead of using its catch-all', async (t) => {
-		const [a, b, c] = await allocatePorts(3);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort, c.ingressPort] });
 		const otherSocket = path.join(socketDir, `other-${++socketSeq}.sock`);
 		const otherUpstream = await startUdsUpstream(otherSocket);
 		t.after(() => otherUpstream.close());
-		const nodeB = await startNode(t, b, {
-			routes: [
-				{
-					sni: '',
-					upstreams: [{ kind: 'uds', path: otherSocket }],
-					terminateTls: true,
-					cert: { certChain: cert, privateKey: key },
-				},
-			],
-		});
-		const nodeC = await startNode(t, c, { peers: [a.ingressPort] });
+		const [nodeA, nodeB, nodeC] = await startNodes(t, 3, ([a, b, c]) => [
+			{ peers: [b.ingressPort, c.ingressPort] },
+			{
+				routes: [
+					{
+						sni: '',
+						upstreams: [{ kind: 'uds', path: otherSocket }],
+						terminateTls: true,
+						cert: { certChain: cert, privateKey: key },
+					},
+				],
+			},
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamC = await startUdsUpstream(nodeC.socketPath);
 		t.after(() => upstreamC.close());
 		await markDown(nodeA);
-		assert.equal(await tryEcho({ port: b.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeB.publicPort }), 'ping');
 		assert.equal(otherUpstream.sources.length, 1);
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamC.sources.length, 2);
 		assert.equal(otherUpstream.sources.length, 1);
-		const ingressB = nodeB.proxy.metrics().listeners.find((l) => l.address === `127.0.0.1:${b.ingressPort}`)!;
+		const ingressB = nodeB.proxy.metrics().listeners.find((l) => l.address === `127.0.0.1:${nodeB.ingressPort}`)!;
 		assert.equal(count(ingressB.errorsByReason, 'no_route'), 1);
 	});
 
 	it('closes the client when every node is down, without forwarding twice', async (t) => {
-		const [a, b, c] = await allocatePorts(3);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort, c.ingressPort] });
-		const nodeB = await startNode(t, b, { peers: [a.ingressPort, c.ingressPort] });
-		const nodeC = await startNode(t, c, { peers: [a.ingressPort, b.ingressPort] });
+		const [nodeA, nodeB, nodeC] = await startNodes(t, 3, ([a, b, c]) => [
+			{ peers: [b.ingressPort, c.ingressPort] },
+			{ peers: [a.ingressPort, c.ingressPort] },
+			{ peers: [a.ingressPort, b.ingressPort] },
+		]);
 		await markDown(nodeA);
 		await markDown(nodeB);
 		await markDown(nodeC);
 
-		assert.equal(await tryEcho({ port: a.publicPort }), null);
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 		assert.equal(routeMetrics(nodeA).failover!.exhausted, 1);
 		for (const peer of [nodeB, nodeC]) {
 			const route = routeMetrics(peer);
@@ -728,32 +835,36 @@ describe('peer failover', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, 
 
 	it('the peer verifies the client certificate of a forwarded mTLS connection', async (t) => {
 		const ca = generateClientCa();
-		const [a, b] = await allocatePorts(2);
 		// The forwarding node has no client-cert policy at all; any check must be the peer's.
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort] });
-		const nodeB = await startNode(t, b, {
-			peers: [a.ingressPort],
-			mtls: { clientCaCert: ca.caCert, requireClientCert: true },
-		});
+		const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+			{ peers: [b.ingressPort] },
+			{ peers: [a.ingressPort], mtls: { clientCaCert: ca.caCert, requireClientCert: true } },
+		]);
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamB.close());
 		await markDown(nodeA);
 
-		assert.equal(await tryEcho({ port: a.publicPort }), null, 'no client cert');
-		assert.equal(await tryEcho({ port: a.publicPort, clientCert: ca.clientCert, clientKey: ca.clientKey }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), null, 'no client cert');
+		assert.equal(await tryEcho({ port: nodeA.publicPort, clientCert: ca.clientCert, clientKey: ca.clientKey }), 'ping');
 		assert.equal(upstreamB.sources.length, 1);
 	});
 
 	it('closes a connection whose local upstream dies mid-stream instead of forwarding it', async (t) => {
-		const [a, b] = await allocatePorts(2);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort] });
-		const nodeB = await startNode(t, b, { peers: [a.ingressPort] });
+		const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+			{ peers: [b.ingressPort] },
+			{ peers: [a.ingressPort] },
+		]);
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamB.close());
 
 		const closed = new Promise<string>((resolve) => {
-			const socket = tls.connect({ host: '127.0.0.1', port: a.publicPort, servername: SNI, rejectUnauthorized: false });
+			const socket = tls.connect({
+				host: '127.0.0.1',
+				port: nodeA.publicPort,
+				servername: SNI,
+				rejectUnauthorized: false,
+			});
 			socket.on('secureConnect', () => socket.write('ping'));
 			socket.once('data', () => void upstreamA.close());
 			socket.on('error', () => {});
@@ -794,13 +905,16 @@ for (const [mode, passthrough] of routeModes) {
 			];
 			for (const [name, localUpstream] of localUpstreams) {
 				it(`serves the first connection from a peer, with ${name}`, async (t) => {
-					const [a, b] = await allocatePorts(2);
-					const nodeA = await startNode(t, a, { peers: [b.ingressPort], passthrough, ...(await localUpstream()) });
-					const nodeB = await startNode(t, b);
+					const nodeB = await startNode(t);
+					const nodeA = await startNode(t, async () => ({
+						peers: [nodeB.ingressPort],
+						passthrough,
+						...(await localUpstream()),
+					}));
 					const upstreamB = await startUdsUpstream(nodeB.socketPath);
 					t.after(() => upstreamB.close());
 
-					assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+					assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 					assert.deepEqual(upstreamB.sources, [CLIENT_ADDRESS], 'the peer sees the real client');
 					const route = routeMetrics(nodeA);
 					assert.equal(count(route.errorsByReason, 'upstream_connect'), 1, 'the local failure is counted');
@@ -808,7 +922,7 @@ for (const [mode, passthrough] of routeModes) {
 					assert.equal(route.failover!.peers[0].forwarded, 1);
 					assert.equal(route.failover!.exhausted, 0);
 
-					assert.equal(await tryEcho({ port: a.publicPort }), 'ping', 'later connections go straight to the peer');
+					assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping', 'later connections go straight to the peer');
 					assert.equal(count(routeMetrics(nodeA).errorsByReason, 'upstream_connect'), 1);
 					assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 2);
 				});
@@ -818,16 +932,15 @@ for (const [mode, passthrough] of routeModes) {
 				'forwards on a connect error that is not a refusal, and marks nothing',
 				{ skip: process.getuid?.() === 0 && 'root ignores socket file permissions' },
 				async (t) => {
-					const [a, b] = await allocatePorts(2);
-					const nodeA = await startNode(t, a, { peers: [b.ingressPort], passthrough });
+					const nodeB = await startNode(t);
+					const nodeA = await startNode(t, { peers: [nodeB.ingressPort], passthrough });
 					const upstreamA = await startUdsUpstream(nodeA.socketPath);
 					t.after(() => upstreamA.close());
 					fs.chmodSync(nodeA.socketPath, 0);
-					const nodeB = await startNode(t, b);
 					const upstreamB = await startUdsUpstream(nodeB.socketPath);
 					t.after(() => upstreamB.close());
 
-					assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+					assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 					assert.equal(upstreamB.sources.length, 1);
 					assert.equal(upstreamA.sources.length, 0);
 					const route = routeMetrics(nodeA);
@@ -838,10 +951,9 @@ for (const [mode, passthrough] of routeModes) {
 			);
 
 			it('closes the client when every peer refuses, counting one upstream_connect', async (t) => {
-				const [a] = await allocatePorts(1);
-				const nodeA = await startNode(t, a, { peers: [await getFreePort()], passthrough });
+				const nodeA = await startNode(t, async () => ({ peers: [await getFreePort()], passthrough }));
 
-				assert.equal(await tryEcho({ port: a.publicPort }), null);
+				assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 				const route = routeMetrics(nodeA);
 				assert.equal(count(route.errorsByReason, 'upstream_connect'), 1);
 				assert.equal(route.failover!.exhausted, 1);
@@ -849,10 +961,9 @@ for (const [mode, passthrough] of routeModes) {
 			});
 
 			it('tries the peers again when a draining route falls back to a local upstream that refuses', async (t) => {
-				const [a] = await allocatePorts(1);
-				const nodeA = await startNode(t, a, { peers: [await getFreePort()], passthrough, drain: true });
+				const nodeA = await startNode(t, async () => ({ peers: [await getFreePort()], passthrough, drain: true }));
 
-				assert.equal(await tryEcho({ port: a.publicPort }), null);
+				assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 				const failover = routeMetrics(nodeA).failover!;
 				assert.equal(failover.localFallbacks, 1);
 				assert.equal(failover.exhausted, 1);
@@ -860,10 +971,8 @@ for (const [mode, passthrough] of routeModes) {
 			});
 
 			it('a suspended route does not forward when its resolved upstream refuses', async (t) => {
-				const [a] = await allocatePorts(1);
 				const peer = await startFakePeer(t, 'answering');
-				const deadPort = await getFreePort();
-				const nodeA = await startNode(t, a, {
+				const nodeA = await startNode(t, {
 					routes: [
 						{
 							sni: SNI,
@@ -875,6 +984,7 @@ for (const [mode, passthrough] of routeModes) {
 						},
 					],
 				});
+				const deadPort = await getFreePort();
 				nodeA.proxy.on('suspended', (conn) =>
 					nodeA.proxy.resolveConnection(conn.id, {
 						upstream: { kind: 'tcp', host: '127.0.0.1', port: deadPort },
@@ -883,7 +993,7 @@ for (const [mode, passthrough] of routeModes) {
 					})
 				);
 
-				assert.equal(await tryEcho({ port: a.publicPort }), null);
+				assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 				await sleep(50);
 				assert.equal(peer.seen.forwarded, 0);
 				assert.equal(count(routeMetrics(nodeA).errorsByReason, 'upstream_connect'), 1);
@@ -896,19 +1006,19 @@ for (const [mode, passthrough] of routeModes) {
 					const handshakeMs = 2000;
 
 					it('gives the peer the rest of the handshake timeout', async (t) => {
-						const [a, b] = await allocatePorts(2);
-						const nodeA = await startNode(t, a, {
-							peers: [b.ingressPort],
+						const tcpUpstream = await startHangingUpstream(t);
+						const nodeB = await startNode(t);
+						const nodeA = await startNode(t, {
+							peers: [nodeB.ingressPort],
 							passthrough,
-							tcpUpstream: await startHangingUpstream(t),
+							tcpUpstream,
 							publicProtection: { tlsHandshakeTimeoutMs: handshakeMs },
 						});
-						const nodeB = await startNode(t, b);
 						const upstreamB = await startUdsUpstream(nodeB.socketPath);
 						t.after(() => upstreamB.close());
 
 						const started = performance.now();
-						assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+						assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 						const elapsed = performance.now() - started;
 						assert.ok(elapsed >= handshakeMs * 0.4, `the local connect was given time: ${elapsed} ms`);
 						assert.ok(elapsed < handshakeMs, `within the handshake timeout: ${elapsed} ms`);
@@ -918,17 +1028,17 @@ for (const [mode, passthrough] of routeModes) {
 					});
 
 					it('closes a client no peer answered at the end of the handshake timeout', async (t) => {
-						const [a] = await allocatePorts(1);
 						const peer = await startFakePeer(t, 'silent');
-						const nodeA = await startNode(t, a, {
+						const tcpUpstream = await startHangingUpstream(t);
+						const nodeA = await startNode(t, {
 							peers: [peer.port],
 							passthrough,
-							tcpUpstream: await startHangingUpstream(t),
+							tcpUpstream,
 							publicProtection: { tlsHandshakeTimeoutMs: handshakeMs },
 						});
 
 						const started = performance.now();
-						assert.equal(await tryEcho({ port: a.publicPort }), null);
+						assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 						const elapsed = performance.now() - started;
 						assert.equal(peer.seen.forwarded, 1, 'the peer was tried');
 						assert.ok(elapsed >= handshakeMs * 0.9, `the peer was given the rest: ${elapsed} ms`);
@@ -939,18 +1049,18 @@ for (const [mode, passthrough] of routeModes) {
 					});
 
 					it('keeps one allowance across a silent drain peer, the local connect and a silent peer', async (t) => {
-						const [a] = await allocatePorts(1);
 						const peer = await startFakePeer(t, 'silent');
-						const nodeA = await startNode(t, a, {
+						const tcpUpstream = await startHangingUpstream(t);
+						const nodeA = await startNode(t, {
 							peers: [peer.port],
 							passthrough,
 							drain: true,
-							tcpUpstream: await startHangingUpstream(t),
+							tcpUpstream,
 							publicProtection: { tlsHandshakeTimeoutMs: handshakeMs },
 						});
 
 						const started = performance.now();
-						assert.equal(await tryEcho({ port: a.publicPort }), null);
+						assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 						const elapsed = performance.now() - started;
 						assert.equal(peer.seen.forwarded, 2, 'tried by the drain, and again once the local connect failed');
 						assert.ok(elapsed >= handshakeMs * 0.9, `the allowance was used: ${elapsed} ms`);
@@ -970,11 +1080,10 @@ for (const [mode, passthrough] of routeModes) {
 					const handshakeMs = 3000;
 					async function startDyingNode(
 						t: TestContext,
-						ports: { publicPort: number; ingressPort: number },
 						peer: number
 					): Promise<{ node: Node; killUpstream(): void }> {
 						const upstream = await startHangingUpstream(t);
-						const node = await startNode(t, ports, {
+						const node = await startNode(t, {
 							peers: [peer],
 							passthrough,
 							tcpUpstream: { host: upstream.host, port: upstream.port },
@@ -984,14 +1093,13 @@ for (const [mode, passthrough] of routeModes) {
 					}
 
 					it('gives the peer the time that is left', async (t) => {
-						const [a, b] = await allocatePorts(2);
-						const nodeB = await startNode(t, b);
+						const nodeB = await startNode(t);
 						const upstreamB = await startUdsUpstream(nodeB.socketPath);
 						t.after(() => upstreamB.close());
-						const { node: nodeA, killUpstream } = await startDyingNode(t, a, b.ingressPort);
+						const { node: nodeA, killUpstream } = await startDyingNode(t, nodeB.ingressPort);
 
 						const started = performance.now();
-						const reply = tryEcho({ port: a.publicPort });
+						const reply = tryEcho({ port: nodeA.publicPort });
 						setTimeout(killUpstream, 200);
 						assert.equal(await reply, 'ping');
 						const elapsed = performance.now() - started;
@@ -1001,12 +1109,11 @@ for (const [mode, passthrough] of routeModes) {
 					});
 
 					it('closes at the end of the handshake timeout when the peer stays silent', async (t) => {
-						const [a] = await allocatePorts(1);
 						const peer = await startFakePeer(t, 'silent');
-						const { node: nodeA, killUpstream } = await startDyingNode(t, a, peer.port);
+						const { node: nodeA, killUpstream } = await startDyingNode(t, peer.port);
 
 						const started = performance.now();
-						const reply = tryEcho({ port: a.publicPort });
+						const reply = tryEcho({ port: nodeA.publicPort });
 						setTimeout(killUpstream, 200);
 						assert.equal(await reply, null);
 						const elapsed = performance.now() - started;
@@ -1019,26 +1126,24 @@ for (const [mode, passthrough] of routeModes) {
 			);
 
 			it('closes a connection whose local upstream accepts and then resets, without a peer', async (t) => {
-				const [a] = await allocatePorts(1);
 				const peer = await startFakePeer(t, 'answering');
-				const nodeA = await startNode(t, a, { peers: [peer.port], passthrough });
+				const nodeA = await startNode(t, { peers: [peer.port], passthrough });
 				const server = net.createServer((socket) => socket.destroy());
 				await new Promise<void>((resolve) => server.listen(nodeA.socketPath, resolve));
 				t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-				assert.equal(await tryEcho({ port: a.publicPort }), null);
+				assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 				await sleep(50);
 				assert.equal(peer.seen.forwarded, 0);
 				assert.equal(count(routeMetrics(nodeA).errorsByReason, 'upstream_connect'), 0);
 			});
 
 			it('a peer that answered is not retried when it then closes', async (t) => {
-				const [a] = await allocatePorts(1);
 				const committing = await startFakePeer(t, 'commits');
 				const next = await startFakePeer(t, 'answering');
-				const nodeA = await startNode(t, a, { peers: [committing.port, next.port], passthrough });
+				const nodeA = await startNode(t, { peers: [committing.port, next.port], passthrough });
 
-				assert.equal(await tryEcho({ port: a.publicPort }), null);
+				assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 				await sleep(50);
 				assert.equal(committing.seen.forwarded, 1);
 				assert.equal(next.seen.forwarded, 0);
@@ -1052,11 +1157,9 @@ for (const [mode, passthrough] of routeModes) {
 
 describe('a passthrough failover route', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, () => {
 	it('reaches a TLS server behind the peer when both nodes pass through', async (t) => {
-		const [a, b] = await allocatePorts(2);
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort], passthrough: true });
 		const upstreamPath = path.join(socketDir, `tls-${++socketSeq}.sock`);
 		await startTlsUdsUpstream(t, upstreamPath);
-		await startNode(t, b, {
+		const nodeB = await startNode(t, {
 			routes: [
 				{
 					sni: SNI,
@@ -1066,20 +1169,20 @@ describe('a passthrough failover route', { skip: noClientAddress, timeout: SUITE
 				},
 			],
 		});
+		const nodeA = await startNode(t, { peers: [nodeB.ingressPort], passthrough: true });
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 1);
 	});
 
 	it('serves a local upstream that accepts, without a peer', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
-		const nodeA = await startNode(t, a, { peers: [peer.port], passthrough: true });
+		const nodeA = await startNode(t, { peers: [peer.port], passthrough: true });
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
 
 		const hello = clientHello(SNI);
-		const client = await connectRaw(a.publicPort);
+		const client = await connectRaw(nodeA.publicPort);
 		t.after(() => void client.destroy());
 		const echoed = new Promise<number>((resolve) => client.once('data', (chunk: Buffer) => resolve(chunk.length)));
 		client.write(hello);
@@ -1090,15 +1193,14 @@ describe('a passthrough failover route', { skip: noClientAddress, timeout: SUITE
 	});
 
 	it('an ingress connection is closed with no bytes and goes to no peer, so the forwarder moves on', async (t) => {
-		const [a, b, c] = await allocatePorts(3);
 		const peerOfB = await startFakePeer(t, 'answering');
-		const nodeA = await startNode(t, a, { peers: [b.ingressPort, c.ingressPort], passthrough: true });
-		const nodeB = await startNode(t, b, { peers: [peerOfB.port], passthrough: true });
-		const nodeC = await startNode(t, c);
+		const nodeC = await startNode(t);
+		const nodeB = await startNode(t, { peers: [peerOfB.port], passthrough: true });
+		const nodeA = await startNode(t, { peers: [nodeB.ingressPort, nodeC.ingressPort], passthrough: true });
 		const upstreamC = await startUdsUpstream(nodeC.socketPath);
 		t.after(() => upstreamC.close());
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamC.sources.length, 1);
 		const failoverA = routeMetrics(nodeA).failover!;
 		assert.equal(count(failoverA.peers[0].failuresByReason, 'zero_byte_close'), 1);
@@ -1135,13 +1237,12 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	}
 
 	it('uses the connection it made before the handshake, without a second connect', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
-		const nodeA = await startNode(t, a, { peers: [peer.port] });
+		const nodeA = await startNode(t, { peers: [peer.port] });
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamA.accepted, 1);
 		assert.deepEqual(upstreamA.sources, [CLIENT_ADDRESS]);
 		assert.equal(peer.seen.forwarded, 0);
@@ -1149,14 +1250,13 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	});
 
 	it('connects each client only to the destination its protocol selects', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
 		const [h1Path, h2Path] = [nextSocket(), nextSocket()];
 		const h1 = await startUdsUpstream(h1Path);
 		const h2 = await startUdsUpstream(h2Path);
 		t.after(() => h1.close());
 		t.after(() => h2.close());
-		await startNode(t, a, { routes: [splitRoute(h1Path, h2Path, [peer.port])] });
+		const nodeA = await startNode(t, { routes: [splitRoute(h1Path, h2Path, [peer.port])] });
 
 		const cases: [string[] | undefined, UdsUpstream, string | false][] = [
 			[['h2'], h2, 'h2'],
@@ -1168,7 +1268,7 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 		for (const [alpn, served, expected] of cases) {
 			const before = served.sources.length;
 			let negotiated: string | false | null = null;
-			const reply = await tryEcho({ port: a.publicPort, alpn, onSecure: (s) => (negotiated = s.alpnProtocol) });
+			const reply = await tryEcho({ port: nodeA.publicPort, alpn, onSecure: (s) => (negotiated = s.alpnProtocol) });
 			assert.equal(reply, 'ping', `offer ${alpn}`);
 			assert.equal(negotiated, expected, `offer ${alpn}`);
 			assert.equal(served.sources.length, before + 1, `offer ${alpn}`);
@@ -1180,15 +1280,13 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	});
 
 	it('with only its h2 destination refusing, forwards an h2 client and serves an h1 client until the route is marked', async (t) => {
-		const [a, b] = await allocatePorts(2);
 		const [h1Path, absentH2] = [nextSocket(), nextSocket()];
 		const h1 = await startUdsUpstream(h1Path);
 		t.after(() => h1.close());
-		const nodeA = await startNode(t, a, { routes: [splitRoute(h1Path, absentH2, [b.ingressPort])] });
 		const peerPath = nextSocket();
 		const upstreamB = await startUdsUpstream(peerPath);
 		t.after(() => upstreamB.close());
-		await startNode(t, b, {
+		const nodeB = await startNode(t, {
 			routes: [
 				{
 					sni: SNI,
@@ -1199,14 +1297,15 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 				},
 			],
 		});
+		const nodeA = await startNode(t, { routes: [splitRoute(h1Path, absentH2, [nodeB.ingressPort])] });
 
-		assert.equal(await tryEcho({ port: a.publicPort, alpn: ['http/1.1'] }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort, alpn: ['http/1.1'] }), 'ping');
 		assert.equal(h1.sources.length, 1, 'nothing marked yet: served locally');
 		assert.equal(upstreamB.sources.length, 0);
 
 		let negotiated: string | false | null = null;
 		const reply = await tryEcho({
-			port: a.publicPort,
+			port: nodeA.publicPort,
 			alpn: ['http/1.1', 'h2'],
 			onSecure: (s) => (negotiated = s.alpnProtocol),
 		});
@@ -1217,23 +1316,22 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 		assert.equal(routeMetrics(nodeA).failover!.refusingSlots, 1);
 
 		// A refusing h2 destination now means the route is down, for either protocol.
-		assert.equal(await tryEcho({ port: a.publicPort, alpn: ['http/1.1'] }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort, alpn: ['http/1.1'] }), 'ping');
 		assert.equal(h1.sources.length, 1);
 		assert.equal(upstreamB.sources.length, 2);
 		assert.equal(count(routeMetrics(nodeA).errorsByReason, 'upstream_connect'), 1);
 	});
 
 	it('connects after the handshake for a hello too large to replay, which a healthy h2 destination still serves', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
 		const [absentH1, h2Path] = [nextSocket(), nextSocket()];
 		const h2 = await startUdsUpstream(h2Path);
 		t.after(() => h2.close());
-		const nodeA = await startNode(t, a, { routes: [splitRoute(absentH1, h2Path, [peer.port])] });
+		const nodeA = await startNode(t, { routes: [splitRoute(absentH1, h2Path, [peer.port])] });
 
 		// Over symphony's 16 KiB hello cap: the name is parsed, the offer past the cap is not.
 		const filler = Array.from({ length: 100 }, (_, i) => `filler-${i}-`.padEnd(200, 'x'));
-		assert.equal(await tryEcho({ port: a.publicPort, alpn: [...filler, 'h2'] }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort, alpn: [...filler, 'h2'] }), 'ping');
 		assert.equal(h2.sources.length, 1);
 		assert.equal(peer.seen.forwarded, 0);
 		const route = routeMetrics(nodeA);
@@ -1242,16 +1340,15 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	});
 
 	it('closes the upstream with no bytes when a client fails its handshake, and tries no peer', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
 		const [h1Path, h2Path] = [nextSocket(), nextSocket()];
 		const h1 = await startUdsUpstream(h1Path);
 		const h2 = await startUdsUpstream(h2Path);
 		t.after(() => h1.close());
 		t.after(() => h2.close());
-		const nodeA = await startNode(t, a, { routes: [splitRoute(h1Path, h2Path, [peer.port])] });
+		const nodeA = await startNode(t, { routes: [splitRoute(h1Path, h2Path, [peer.port])] });
 
-		assert.equal(await tryEcho({ port: a.publicPort, alpn: ['mqtt'] }), null, 'no protocol in common');
+		assert.equal(await tryEcho({ port: nodeA.publicPort, alpn: ['mqtt'] }), null, 'no protocol in common');
 		await waitFor(() => h1.closedWithNoBytes === 1);
 		assert.equal(h1.accepted, 1);
 		assert.equal(h1.sources.length, 0);
@@ -1265,21 +1362,20 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	describe('that requires a client certificate', () => {
 		it('lets no client reach its upstream before the certificate is verified', async (t) => {
 			const ca = generateClientCa();
-			const [a] = await allocatePorts(1);
 			const peer = await startFakePeer(t, 'answering');
-			const nodeA = await startNode(t, a, {
+			const nodeA = await startNode(t, {
 				peers: [peer.port],
 				mtls: { clientCaCert: ca.caCert, requireClientCert: true },
 			});
 			const upstreamA = await startUdsUpstream(nodeA.socketPath);
 			t.after(() => upstreamA.close());
 
-			assert.equal(await tryEcho({ port: a.publicPort }), null);
+			assert.equal(await tryEcho({ port: nodeA.publicPort }), null);
 			await sleep(50);
 			assert.equal(upstreamA.accepted, 0);
 			assert.equal(count(routeMetrics(nodeA).errorsByReason, 'client_cert_missing'), 1);
 
-			assert.equal(await tryEcho({ port: a.publicPort, clientCert: ca.clientCert, clientKey: ca.clientKey }), 'ping');
+			assert.equal(await tryEcho({ port: nodeA.publicPort, clientCert: ca.clientCert, clientKey: ca.clientKey }), 'ping');
 			assert.equal(upstreamA.accepted, 1);
 			assert.equal(upstreamA.sources.length, 1);
 			assert.equal(peer.seen.forwarded, 0);
@@ -1287,31 +1383,29 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 
 		it('loses the connection that finds its upstream dead, and forwards once the slot is marked', async (t) => {
 			const ca = generateClientCa();
-			const [a, b] = await allocatePorts(2);
 			const client = { clientCert: ca.clientCert, clientKey: ca.clientKey };
 			const mtls = { clientCaCert: ca.caCert, requireClientCert: true };
-			const nodeA = await startNode(t, a, { peers: [b.ingressPort], mtls });
-			const nodeB = await startNode(t, b, { mtls });
+			const nodeB = await startNode(t, { mtls });
+			const nodeA = await startNode(t, { peers: [nodeB.ingressPort], mtls });
 			const upstreamB = await startUdsUpstream(nodeB.socketPath);
 			t.after(() => upstreamB.close());
 
-			assert.equal(await tryEcho({ port: a.publicPort, ...client }), null);
+			assert.equal(await tryEcho({ port: nodeA.publicPort, ...client }), null);
 			assert.equal(count(routeMetrics(nodeA).errorsByReason, 'upstream_connect'), 1);
 			assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 0);
 
-			assert.equal(await tryEcho({ port: a.publicPort, ...client }), 'ping');
+			assert.equal(await tryEcho({ port: nodeA.publicPort, ...client }), 'ping');
 			assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 1);
 			assert.equal(upstreamB.sources.length, 1);
 		});
 	});
 
 	it('closes the upstream when a client abandons its handshake', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
-		const nodeA = await startNode(t, a, { peers: [peer.port] });
+		const nodeA = await startNode(t, { peers: [peer.port] });
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
-		const relay = await startSlowRelay(t, a.publicPort, 60_000);
+		const relay = await startSlowRelay(t, nodeA.publicPort, 60_000);
 
 		const socket = net.connect({ host: '127.0.0.1', port: relay });
 		const client = tls.connect({ socket, servername: SNI, rejectUnauthorized: false });
@@ -1328,12 +1422,11 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 		['behind unread bytes', 'bye'],
 	] as const) {
 		it(`replaces a connection the upstream closed during a slow handshake, ${how}`, async (t) => {
-			const [a] = await allocatePorts(1);
 			const peer = await startFakePeer(t, 'answering');
-			const nodeA = await startNode(t, a, { peers: [peer.port] });
+			const nodeA = await startNode(t, { peers: [peer.port] });
 			const upstreamA = await startUdsUpstream(nodeA.socketPath, { closeIdleAfterMs: 100, farewell });
 			t.after(() => upstreamA.close());
-			const relay = await startSlowRelay(t, a.publicPort, 400);
+			const relay = await startSlowRelay(t, nodeA.publicPort, 400);
 
 			const socket = net.connect({ host: '127.0.0.1', port: relay });
 			assert.equal(await tryEcho({ port: relay, socket }), 'ping');
@@ -1346,11 +1439,10 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	}
 
 	it('loses the connection, once counted, when the upstream stops during the handshake', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
-		const nodeA = await startNode(t, a, { peers: [peer.port] });
+		const nodeA = await startNode(t, { peers: [peer.port] });
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
-		const relay = await startSlowRelay(t, a.publicPort, 400);
+		const relay = await startSlowRelay(t, nodeA.publicPort, 400);
 
 		const socket = net.connect({ host: '127.0.0.1', port: relay });
 		const reply = tryEcho({ port: relay, socket });
@@ -1366,7 +1458,6 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	});
 
 	it('tries its other local slots before any peer', async (t) => {
-		const [a] = await allocatePorts(1);
 		const peer = await startFakePeer(t, 'answering');
 		const [absent, live] = [nextSocket(), nextSocket()];
 		const upstreamA = await startUdsUpstream(live);
@@ -1376,9 +1467,9 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 			{ kind: 'uds', path: absent },
 			{ kind: 'uds', path: live },
 		];
-		const nodeA = await startNode(t, a, { routes: [route] });
+		const nodeA = await startNode(t, { routes: [route] });
 
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamA.sources.length, 1);
 		assert.equal(peer.seen.forwarded, 0);
 		const metrics = routeMetrics(nodeA);
@@ -1387,14 +1478,13 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 	});
 
 	it('on the ingress listener still connects after its handshake, and goes to no peer', async (t) => {
-		const [b] = await allocatePorts(1);
 		const peerOfB = await startFakePeer(t, 'answering');
-		const nodeB = await startNode(t, b, { peers: [peerOfB.port] });
+		const nodeB = await startNode(t, { peers: [peerOfB.port] });
 
-		const socket = await connectRaw(b.ingressPort);
+		const socket = await connectRaw(nodeB.ingressPort);
 		socket.write(proxyV2Header(CLIENT_ADDRESS, 4000));
 		let handshakeFinished = false;
-		const reply = await tryEcho({ port: b.ingressPort, socket, onSecure: () => (handshakeFinished = true) });
+		const reply = await tryEcho({ port: nodeB.ingressPort, socket, onSecure: () => (handshakeFinished = true) });
 		assert.equal(reply, null);
 		assert.ok(handshakeFinished);
 		await sleep(50);
@@ -1410,15 +1500,14 @@ describe('a TLS-terminating failover route', { skip: noClientAddress, timeout: S
 		{ skip: process.platform !== 'linux' && 'relies on Linux dropping SYNs' },
 		async (t) => {
 			const handshakeMs = 3000;
-			const [a] = await allocatePorts(1);
 			const peer = await startFakePeer(t, 'answering');
 			const upstream = await startHangingUpstream(t, 800);
-			const nodeA = await startNode(t, a, {
+			const nodeA = await startNode(t, {
 				peers: [peer.port],
 				tcpUpstream: { host: upstream.host, port: upstream.port },
 				publicProtection: { tlsHandshakeTimeoutMs: handshakeMs },
 			});
-			const relay = await startSlowRelay(t, a.publicPort, 60_000);
+			const relay = await startSlowRelay(t, nodeA.publicPort, 60_000);
 
 			const started = performance.now();
 			const socket = net.connect({ host: '127.0.0.1', port: relay });
@@ -1446,21 +1535,22 @@ describe(
 		const spill: SpillConfig = { step: 1, maxFraction: 0.5 };
 
 		it('spills a share of new connections to a less-loaded peer while the local threads are busy', async (t) => {
-			const [a, b] = await allocatePorts(2);
 			const hot = await startWorkerUpstream(t, { busy: true });
 			const idle = await startWorkerUpstream(t);
-			const nodeA = await startNode(t, a, { peers: [b.ingressPort], spill, upstream: hot });
-			const nodeB = await startNode(t, b, { peers: [a.ingressPort], spill, upstream: idle });
+			const [nodeA, nodeB] = await startNodes(t, 2, ([a, b]) => [
+				{ peers: [b.ingressPort], spill, upstream: hot },
+				{ peers: [a.ingressPort], spill, upstream: idle },
+			]);
 
 			await waitFor(() => (routeMetrics(nodeA).failover!.spill?.fraction ?? 0) >= 0.5, 15_000);
 			const before = routeMetrics(nodeA).failover!;
 			assert.ok(before.spill!.localLoad! >= 0.75, `local load ${before.spill!.localLoad}`);
-			assert.equal(before.spill!.target, `127.0.0.1:${b.ingressPort}`);
+			assert.equal(before.spill!.target, `127.0.0.1:${nodeB.ingressPort}`);
 			assert.ok(before.peers[0].load! < 0.5, `peer load ${before.peers[0].load}`);
 			assert.ok(before.peers[0].rttMs! > 0);
 
 			const connections = 40;
-			for (let i = 0; i < connections; i++) assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+			for (let i = 0; i < connections; i++) assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 			const spilled = routeMetrics(nodeA).failover!.peers[0].spilled;
 			assert.ok(spilled > 0 && spilled < connections, `spilled ${spilled} of ${connections}`);
 			assert.equal(idle.sources().length, spilled);
@@ -1479,10 +1569,9 @@ describe(
 		});
 
 		it('at the default poll interval the share holds steadily, and stops as soon as the peer reports it is unavailable', async (t) => {
-			const [a] = await allocatePorts(1);
 			const peer = await startFakePeer(t, 'answering');
 			const hot = await startWorkerUpstream(t, { busy: true });
-			const nodeA = await startNode(t, a, { peers: [peer.port], spill, probeIntervalMs: 1000, upstream: hot });
+			const nodeA = await startNode(t, { peers: [peer.port], spill, probeIntervalMs: 1000, upstream: hot });
 			await waitFor(() => (routeMetrics(nodeA).failover!.spill?.fraction ?? 0) >= 0.5, 15_000);
 
 			// Sampled across more than one poll: the admission is renewed before it expires.
@@ -1499,13 +1588,12 @@ describe(
 		});
 
 		it('a spilled connection whose peer closes without answering is served locally', async (t) => {
-			const [a] = await allocatePorts(1);
 			const peer = await startFakePeer(t, 'answering');
 			const hot = await startWorkerUpstream(t, { busy: true });
-			const nodeA = await startNode(t, a, { peers: [peer.port], spill: { step: 1, maxFraction: 1 }, upstream: hot });
+			const nodeA = await startNode(t, { peers: [peer.port], spill: { step: 1, maxFraction: 1 }, upstream: hot });
 			await waitFor(() => (routeMetrics(nodeA).failover!.spill?.fraction ?? 0) >= 0.99, 15_000);
 
-			assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+			assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 			assert.equal(peer.seen.forwarded, 1, 'the spill was attempted');
 			assert.deepEqual(hot.sources(), [CLIENT_ADDRESS]);
 			const failover = routeMetrics(nodeA).failover!;
@@ -1516,17 +1604,16 @@ describe(
 		});
 
 		it('a peer that does not answer load queries, as 1.5.0 does not, is never a spill target', async (t) => {
-			const [a] = await allocatePorts(1);
 			const peer = await startFakePeer(t, 'legacy');
 			const hot = await startWorkerUpstream(t, { busy: true });
-			const nodeA = await startNode(t, a, { peers: [peer.port], spill, upstream: hot });
+			const nodeA = await startNode(t, { peers: [peer.port], spill, upstream: hot });
 			await waitFor(() => (routeMetrics(nodeA).failover!.spill?.localLoad ?? 0) >= 0.75, 15_000);
 			await waitFor(() => peer.seen.queries >= 5);
 
 			const failover = routeMetrics(nodeA).failover!;
 			assert.equal(failover.spill!.fraction, 0);
 			assert.equal(failover.peers[0].load, undefined);
-			assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+			assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 			assert.equal(peer.seen.forwarded, 0);
 			assert.deepEqual(hot.sources(), [CLIENT_ADDRESS]);
 		});
@@ -1535,8 +1622,7 @@ describe(
 
 describe('an upstream that accepts before it serves', { skip: noClientAddress, timeout: SUITE_TIMEOUT_MS }, () => {
 	async function startPeer(t: TestContext) {
-		const [ports] = await allocatePorts(1);
-		const node = await startNode(t, ports);
+		const node = await startNode(t);
 		const upstream = await startUdsUpstream(node.socketPath);
 		t.after(() => upstream.close());
 		return { node, upstream };
@@ -1571,8 +1657,7 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 	it('keeps a Unix socket that accepts and closes out of rotation until it serves', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const nodeA = await startNode(t, a, { peers: [peer.node.ingressPort] });
+		const nodeA = await startNode(t, { peers: [peer.node.ingressPort] });
 		await markDown(nodeA);
 		const health = recordHealth(nodeA.proxy);
 
@@ -1586,7 +1671,7 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
 		await up;
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamA.sources.length, 1, 'served locally');
 		assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 3);
 		assert.deepEqual(health, ['up']);
@@ -1594,38 +1679,38 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 	it('does not count a proxy in front of a refusing backend as up', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const port = await getFreePort();
+		let port = 0;
 		const backend = path.join(socketDir, `backend-${++socketSeq}.sock`);
-		const nodeA = await startNode(t, a, {
-			peers: [peer.node.ingressPort],
-			passthrough: true,
-			tcpUpstream: { host: '127.0.0.1', port },
+		const nodeA = await startNode(t, async () => {
+			port = await getFreePort();
+			return {
+				peers: [peer.node.ingressPort],
+				passthrough: true,
+				tcpUpstream: { host: '127.0.0.1', port },
+			};
 		});
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping', 'the published port refuses');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping', 'the published port refuses');
 
-		const proxy = await startDockerProxy(t, port, backend);
+		const proxy = await startDockerProxy(t, backend, port);
 		await waitFor(() => proxy.accepted() >= 3);
 		await assertServedByPeerOnly(nodeA, 1);
 
 		const up = routeHealth(nodeA.proxy, 'up');
 		await startTlsUdsUpstream(t, backend);
 		await up;
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 4, 'served locally');
 	});
 
 	it('keeps a down route down when a reload moves it onto a proxy already accepting', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const port = await getFreePort();
 		const backend = path.join(socketDir, `backend-${++socketSeq}.sock`);
-		const nodeA = await startNode(t, a, { peers: [peer.node.ingressPort] });
+		const nodeA = await startNode(t, { peers: [peer.node.ingressPort] });
 		await markDown(nodeA);
 		const health = recordHealth(nodeA.proxy);
-		const proxy = await startDockerProxy(t, port, backend);
+		const proxy = await startDockerProxy(t, backend);
 
-		nodeA.proxy.updateConfig({ routes: [tcpRoute(port, peer.node.ingressPort)] });
+		nodeA.proxy.updateConfig({ routes: [tcpRoute(proxy.port, peer.node.ingressPort)] });
 		await waitFor(() => proxy.accepted() >= 3);
 		await assertServedByPeerOnly(nodeA, 0);
 		assert.deepEqual(health, [], 'no up at the reload');
@@ -1633,25 +1718,23 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 		const up = routeHealth(nodeA.proxy, 'up');
 		await startTlsUdsUpstream(t, backend);
 		await up;
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(routeMetrics(nodeA).failover!.peers[0].forwarded, 3, 'served locally');
 
 		const upstreamA = await startUdsUpstream(nodeA.socketPath);
 		t.after(() => upstreamA.close());
 		nodeA.proxy.updateConfig({ routes: [nodeA.failoverRoute()] });
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(upstreamA.sources.length, 1, 'back on the Unix socket');
 		assert.deepEqual(health, ['up']);
 	});
 
 	it('does not report a replaced endpoint up for the route that replaced it', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const port = await getFreePort();
-		const nodeA = await startNode(t, a, { peers: [peer.node.ingressPort] });
+		const nodeA = await startNode(t, { peers: [peer.node.ingressPort] });
 		await markDown(nodeA);
 		const health = recordHealth(nodeA.proxy);
-		await startDockerProxy(t, port, path.join(socketDir, `backend-${++socketSeq}.sock`));
+		const proxy = await startDockerProxy(t, path.join(socketDir, `backend-${++socketSeq}.sock`));
 
 		let accepted = false;
 		const settling = net.createServer((socket) => {
@@ -1661,7 +1744,7 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 		await new Promise<void>((resolve) => settling.listen(nodeA.socketPath, resolve));
 		t.after(() => new Promise<void>((resolve) => settling.close(() => resolve())));
 		await waitFor(() => accepted, 5000);
-		nodeA.proxy.updateConfig({ routes: [tcpRoute(port, peer.node.ingressPort)] });
+		nodeA.proxy.updateConfig({ routes: [tcpRoute(proxy.port, peer.node.ingressPort)] });
 
 		await sleep(500);
 		assert.deepEqual(health, []);
@@ -1670,8 +1753,7 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 	it('brings a down route up after a reload onto a healthy endpoint', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const nodeA = await startNode(t, a, { peers: [peer.node.ingressPort] });
+		const nodeA = await startNode(t, { peers: [peer.node.ingressPort] });
 		await markDown(nodeA);
 
 		const healthyPath = path.join(socketDir, `healthy-${++socketSeq}.sock`);
@@ -1682,15 +1764,14 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 			routes: [{ ...nodeA.failoverRoute(), upstreams: [{ kind: 'uds', path: healthyPath }] }],
 		});
 		await up;
-		assert.equal(await tryEcho({ port: a.publicPort }), 'ping');
+		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping');
 		assert.equal(healthy.sources.length, 1);
 	});
 
 	it('clears more endpoints than one batch of probes holds', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
 		const paths = Array.from({ length: 65 }, () => path.join(socketDir, `slot-${++socketSeq}.sock`));
-		const nodeA = await startNode(t, a, {
+		const nodeA = await startNode(t, {
 			routes: [
 				{
 					sni: SNI,
@@ -1715,8 +1796,7 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 	it('keeps an upstream down while it closes idle connections sooner than the probe waits', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const nodeA = await startNode(t, a, { peers: [peer.node.ingressPort] });
+		const nodeA = await startNode(t, { peers: [peer.node.ingressPort] });
 		await markDown(nodeA);
 		const closing = await startClosingUpstream(nodeA.socketPath, 50);
 		t.after(() => closing.close());
@@ -1727,8 +1807,7 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 	it('cannot see a close later than the probe waits', async (t) => {
 		const peer = await startPeer(t);
-		const [a] = await allocatePorts(1);
-		const nodeA = await startNode(t, a, { peers: [peer.node.ingressPort] });
+		const nodeA = await startNode(t, { peers: [peer.node.ingressPort] });
 		await markDown(nodeA);
 		const up = routeHealth(nodeA.proxy, 'up');
 		const closing = await startClosingUpstream(nodeA.socketPath, 1000);
@@ -1739,27 +1818,25 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 describe('thread CPU under a PID namespace', { skip: noPidNamespace, timeout: SUITE_TIMEOUT_MS }, () => {
 	it('reads the load of a worker that reports the ids of its own namespace', async (t) => {
-		const [a] = await allocatePorts(1);
 		const hot = await startWorkerUpstream(t, { busy: true, namespace: true });
 		assert.ok(hot.pid < 100, `pid ${hot.pid} is the namespace's, not the host's`);
-		const nodeA = await startNode(t, a, { peers: [await getFreePort()], spill: {}, upstream: hot });
+		const nodeA = await startNode(t, async () => ({ peers: [await getFreePort()], spill: {}, upstream: hot }));
 		await waitFor(() => (routeMetrics(nodeA).failover!.spill?.localLoad ?? 0) >= 0.75, 15_000);
 	});
 });
 
 describe('failover ingress', { timeout: SUITE_TIMEOUT_MS }, () => {
 	it('answers a trusted load query per route name, and closes an untrusted one before reading', async (t) => {
-		const [b, c] = await allocatePorts(2);
-		const nodeB = await startNode(t, b);
-		const query = await connectRaw(b.ingressPort);
+		const nodeB = await startNode(t);
+		const query = await connectRaw(nodeB.ingressPort);
 		const answer = readToEnd(query);
 		query.write(loadQuery([SNI, 'unknown.test', 'not a name']));
 		// The route has no measured load (its upstream names no thread), so nothing is offered.
 		assert.equal(await answer, 'SYMPHONY-LOAD/1\n-\n-\n-\n');
 		assert.equal(ingressMetrics(nodeB).loadQueries, 1);
 
-		const nodeC = await startNode(t, c, { trustedSources: ['10.0.0.0/8'] });
-		const untrusted = await connectRaw(c.ingressPort);
+		const nodeC = await startNode(t, { trustedSources: ['10.0.0.0/8'] });
+		const untrusted = await connectRaw(nodeC.ingressPort);
 		const nothing = readToEnd(untrusted);
 		untrusted.write(loadQuery([SNI]));
 		assert.equal(await nothing, '');
@@ -1768,69 +1845,200 @@ describe('failover ingress', { timeout: SUITE_TIMEOUT_MS }, () => {
 	});
 
 	it('closes an untrusted source before reading, and trustedSources hot-swaps', async (t) => {
-		const [b] = await allocatePorts(1);
-		const nodeB = await startNode(t, b, { trustedSources: ['10.0.0.0/8'] });
+		const nodeB = await startNode(t, { trustedSources: ['10.0.0.0/8'] });
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamB.close());
-		const ingress = () => nodeB.proxy.metrics().listeners.find((l) => l.address === `127.0.0.1:${b.ingressPort}`)!;
+		const ingress = () => nodeB.proxy.metrics().listeners.find((l) => l.address === `127.0.0.1:${nodeB.ingressPort}`)!;
 
-		const socket = await connectRaw(b.ingressPort);
+		const socket = await connectRaw(nodeB.ingressPort);
 		socket.write(proxyV2Header('198.51.100.7', 4000));
-		assert.equal(await tryEcho({ port: b.ingressPort, socket }), null);
+		assert.equal(await tryEcho({ port: nodeB.ingressPort, socket }), null);
 		assert.equal(count(ingress().blockedByReason, 'untrusted_source'), 1);
 
-		nodeB.proxy.updateConfig({ failoverIngress: [{ port: b.ingressPort, trustedSources: ['127.0.0.1/32'] }] });
-		const trusted = await connectRaw(b.ingressPort);
+		nodeB.proxy.updateConfig({ failoverIngress: [{ port: nodeB.ingressPort, trustedSources: ['127.0.0.1/32'] }] });
+		const trusted = await connectRaw(nodeB.ingressPort);
 		trusted.write(proxyV2Header('198.51.100.7', 4000));
-		assert.equal(await tryEcho({ port: b.ingressPort, socket: trusted }), 'ping');
+		assert.equal(await tryEcho({ port: nodeB.ingressPort, socket: trusted }), 'ping');
 		assert.deepEqual(upstreamB.sources, ['198.51.100.7']);
 
 		assert.throws(
-			() => nodeB.proxy.updateConfig({ failoverIngress: [{ port: b.publicPort, trustedSources: [] }] }),
+			() => nodeB.proxy.updateConfig({ failoverIngress: [{ port: nodeB.publicPort, trustedSources: [] }] }),
 			/without failoverIngress/
 		);
 	});
 
 	it('rejects a connection without a PROXY v2 header', async (t) => {
-		const [b] = await allocatePorts(1);
-		const nodeB = await startNode(t, b);
-		const socket = await connectRaw(b.ingressPort);
+		const nodeB = await startNode(t);
+		const socket = await connectRaw(nodeB.ingressPort);
 		socket.write('PROXY TCP4 198.51.100.7 127.0.0.1 4000 443\r\n');
-		assert.equal(await tryEcho({ port: b.ingressPort, socket }), null);
-		const ingress = nodeB.proxy.metrics().listeners.find((l) => l.address === `127.0.0.1:${b.ingressPort}`)!;
+		assert.equal(await tryEcho({ port: nodeB.ingressPort, socket }), null);
+		const ingress = nodeB.proxy.metrics().listeners.find((l) => l.address === `127.0.0.1:${nodeB.ingressPort}`)!;
 		assert.equal(count(ingress.blockedByReason, 'proxy_header_v1'), 1);
 	});
 
 	it('a trusted source can assert the client address that protection, allowedSources and the upstream use', async (t) => {
-		const [b] = await allocatePorts(1);
-		const nodeB = await startNode(t, b, {
+		const nodeB = await startNode(t, {
 			allowedSources: ['203.0.113.0/24'],
 			ingressProtection: { blocklist: ['203.0.113.66/32'] },
 		});
 		const upstreamB = await startUdsUpstream(nodeB.socketPath);
 		t.after(() => upstreamB.close());
 
-		const admitted = await connectRaw(b.ingressPort);
+		const admitted = await connectRaw(nodeB.ingressPort);
 		admitted.write(proxyV2Header('203.0.113.9', 4000));
 		assert.equal(
-			await tryEcho({ port: b.ingressPort, socket: admitted }),
+			await tryEcho({ port: nodeB.ingressPort, socket: admitted }),
 			'ping',
 			'allowedSources admits the asserted address'
 		);
 		assert.deepEqual(upstreamB.sources, ['203.0.113.9']);
 
 		const blocked = new Promise<string>((resolve) => nodeB.proxy.once('blocked', (e) => resolve(e.ip)));
-		const blockedSocket = await connectRaw(b.ingressPort);
+		const blockedSocket = await connectRaw(nodeB.ingressPort);
 		blockedSocket.write(proxyV2Header('203.0.113.66', 4000));
-		assert.equal(await tryEcho({ port: b.ingressPort, socket: blockedSocket }), null);
+		assert.equal(await tryEcho({ port: nodeB.ingressPort, socket: blockedSocket }), null);
 		assert.equal(await blocked, '203.0.113.66');
 
 		// The public listener sees the real 127.0.0.1, which allowedSources refuses.
 		assert.equal(
-			await tryEcho({ port: b.publicPort, socket: net.connect({ host: '127.0.0.1', port: b.publicPort }) }),
+			await tryEcho({ port: nodeB.publicPort, socket: net.connect({ host: '127.0.0.1', port: nodeB.publicPort }) }),
 			null
 		);
 		await sleep(50);
 		assert.equal(upstreamB.sources.length, 1);
+	});
+});
+
+describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS }, () => {
+	it('retries a multi-node start on EADDRINUSE, stopping partially started nodes and releasing probes', async (t) => {
+		const blocker = await reservePort();
+		t.after(blocker.release);
+
+		let attempts = 0;
+		let abandonedPublicPort = 0;
+		let attempt1Released = false;
+		const [nodeA, nodeB] = await startNodes(
+			t,
+			2,
+			([a, b]) => [{ peers: [b.ingressPort] }, { peers: [a.ingressPort] }],
+			async (count) => {
+				attempts++;
+				const reserved = await reserveNodePorts(count);
+				if (attempts === 1) {
+					abandonedPublicPort = reserved.pairs[0].publicPort;
+					const origReleaseAll = reserved.releaseAll;
+					reserved.pairs[1].ingressPort = blocker.port;
+					return {
+						pairs: reserved.pairs,
+						releaseAll: async () => {
+							attempt1Released = true;
+							await origReleaseAll();
+						},
+					};
+				}
+				return reserved;
+			}
+		);
+
+		assert.equal(attempts, 2);
+		assert.equal(attempt1Released, true);
+		assert.notEqual(nodeA.publicPort, abandonedPublicPort);
+		assert.notEqual(nodeB.ingressPort, blocker.port);
+
+		const refused = await new Promise<string | undefined>((resolve) => {
+			const socket = net.connect({ host: '127.0.0.1', port: abandonedPublicPort }, () => {
+				socket.destroy();
+				resolve(undefined);
+			});
+			socket.on('error', (err: NodeJS.ErrnoException) => resolve(err.code));
+		});
+		assert.equal(refused, 'ECONNREFUSED', 'partially started node from failed attempt was stopped');
+
+		const query = await connectRaw(nodeB.ingressPort);
+		const answer = readToEnd(query);
+		query.write(loadQuery([SNI]));
+		assert.equal(await answer, 'SYMPHONY-LOAD/1\n-\n');
+	});
+
+	it('does not swallow non-bind startup errors and releases all probe sockets', async (t) => {
+		assert.equal(isAddressInUseError(new Error('listener 127.0.0.1:80: I/O error: Permission denied (os error 13)')), false);
+		assert.equal(
+			isAddressInUseError(new Error('listener 127.0.0.1:39849: I/O error: Address in use (os error 98)')),
+			true
+		);
+		assert.equal(
+			isAddressInUseError(new Error('listener 127.0.0.1:39849: I/O error: Address already in use (os error 48)')),
+			true
+		);
+
+		let attempts = 0;
+		let released = false;
+		let probedPorts: number[] = [];
+		await assert.rejects(
+			() =>
+				startNodes(
+					t,
+					1,
+					() => [{ trustedSources: ['not-a-cidr'] }],
+					async (count) => {
+						attempts++;
+						const reserved = await reserveNodePorts(count);
+						probedPorts = [reserved.pairs[0].publicPort, reserved.pairs[0].ingressPort];
+						const origReleaseAll = reserved.releaseAll;
+						return {
+							pairs: reserved.pairs,
+							releaseAll: async () => {
+								released = true;
+								await origReleaseAll();
+							},
+						};
+					}
+				),
+			/not-a-cidr|cidr|trusted/i
+		);
+		assert.equal(attempts, 1);
+		assert.equal(released, true);
+		for (const port of probedPorts) {
+			const refused = await new Promise<string | undefined>((resolve) => {
+				const socket = net.connect({ host: '127.0.0.1', port }, () => {
+					socket.destroy();
+					resolve(undefined);
+				});
+				socket.on('error', (err: NodeJS.ErrnoException) => resolve(err.code));
+			});
+			assert.equal(refused, 'ECONNREFUSED', `probe socket on ${port} was released`);
+		}
+	});
+
+	it('gives up after MAX_BIND_ATTEMPTS when bind conflicts persist', async (t) => {
+		const blocker = await reservePort();
+		t.after(blocker.release);
+
+		let attempts = 0;
+		let releaseCount = 0;
+		await assert.rejects(
+			() =>
+				startNodes(
+					t,
+					1,
+					() => [{}],
+					async (count) => {
+						attempts++;
+						const reserved = await reserveNodePorts(count);
+						const origReleaseAll = reserved.releaseAll;
+						reserved.pairs[0].publicPort = blocker.port;
+						return {
+							pairs: reserved.pairs,
+							releaseAll: async () => {
+								releaseCount++;
+								await origReleaseAll();
+							},
+						};
+					}
+				),
+			(err: unknown) => isAddressInUseError(err)
+		);
+		assert.equal(attempts, MAX_BIND_ATTEMPTS);
+		assert.equal(releaseCount, MAX_BIND_ATTEMPTS);
 	});
 });
