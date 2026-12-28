@@ -388,12 +388,14 @@ interface Node {
 
 interface PortReservation {
 	port: number;
+	readonly listening: boolean;
 	release(): Promise<void>;
 }
 
 interface NodePorts {
 	publicPort: number;
 	ingressPort: number;
+	readonly listening: boolean;
 	release(): Promise<void>;
 }
 
@@ -412,15 +414,17 @@ function reservePort(): Promise<PortReservation> {
 		server.once('error', reject);
 		server.listen(0, '127.0.0.1', () => {
 			server.off('error', reject);
-			resolve({ port: (server.address() as net.AddressInfo).port, release });
+			resolve({
+				port: (server.address() as net.AddressInfo).port,
+				get listening() {
+					return server.listening;
+				},
+				release,
+			});
 		});
 	});
 }
 
-/**
- * Reserves `count * 2` distinct ports simultaneously, keeping all probe sockets bound until each
- * node releases its pair immediately before `proxy.start()`.
- */
 async function reserveNodePorts(
 	count: number
 ): Promise<{ pairs: NodePorts[]; releaseAll(): Promise<void> }> {
@@ -441,6 +445,9 @@ async function reserveNodePorts(
 		pairs.push({
 			publicPort: pub.port,
 			ingressPort: ing.port,
+			get listening() {
+				return pub.listening || ing.listening;
+			},
 			release: async () => {
 				await Promise.all([pub.release(), ing.release()]);
 			},
@@ -500,11 +507,7 @@ async function bindNode(ports: NodePorts, opts: NodeOptions = {}): Promise<Node>
 	return { publicPort: ports.publicPort, ingressPort: ports.ingressPort, socketPath, proxy, failoverRoute };
 }
 
-/**
- * Starts `count` nodes as one atomic group: probe sockets stay held until each node's `start()`,
- * and any bind-conflict failure stops partially started nodes, releases all probes, and retries
- * with fresh ports so mutually peering nodes stay consistent.
- */
+/** Retries the whole group on a bind conflict because peers embed each other's ingress ports. */
 async function startNodes(
 	t: TestContext,
 	count: number,
@@ -512,13 +515,15 @@ async function startNodes(
 	reserve: (n: number) => Promise<{ pairs: NodePorts[]; releaseAll(): Promise<void> }> = reserveNodePorts
 ): Promise<Node[]> {
 	for (let attempt = 1; ; attempt++) {
-		const { pairs, releaseAll } = await reserve(count);
+		let releaseAll: () => Promise<void> = async () => {};
 		const started: Node[] = [];
 		try {
-			const specs = await build(pairs);
+			const reserved = await reserve(count);
+			releaseAll = reserved.releaseAll;
+			const specs = await build(reserved.pairs);
 			assert.equal(specs.length, count, 'startNodes spec count mismatch');
 			for (let i = 0; i < count; i++) {
-				started.push(await bindNode(pairs[i], specs[i]));
+				started.push(await bindNode(reserved.pairs[i], specs[i]));
 			}
 			t.after(() => Promise.all(started.map((node) => node.proxy.stop())));
 			return started;
@@ -1679,19 +1684,29 @@ describe('an upstream that accepts before it serves', { skip: noClientAddress, t
 
 	it('does not count a proxy in front of a refusing backend as up', async (t) => {
 		const peer = await startPeer(t);
-		let port = 0;
 		const backend = path.join(socketDir, `backend-${++socketSeq}.sock`);
-		const nodeA = await startNode(t, async () => {
-			port = await getFreePort();
-			return {
-				peers: [peer.node.ingressPort],
-				passthrough: true,
-				tcpUpstream: { host: '127.0.0.1', port },
-			};
-		});
-		assert.equal(await tryEcho({ port: nodeA.publicPort }), 'ping', 'the published port refuses');
-
-		const proxy = await startDockerProxy(t, backend, port);
+		let nodeA!: Node;
+		let proxy!: Awaited<ReturnType<typeof startDockerProxy>>;
+		for (let attempt = 1; ; attempt++) {
+			let port = 0;
+			const candidate = await startNode(t, async () => {
+				port = await getFreePort();
+				return {
+					peers: [peer.node.ingressPort],
+					passthrough: true,
+					tcpUpstream: { host: '127.0.0.1', port },
+				};
+			});
+			assert.equal(await tryEcho({ port: candidate.publicPort }), 'ping', 'the published port refuses');
+			try {
+				proxy = await startDockerProxy(t, backend, port);
+				nodeA = candidate;
+				break;
+			} catch (err) {
+				await candidate.proxy.stop();
+				if (attempt >= MAX_BIND_ATTEMPTS || !isAddressInUseError(err)) throw err;
+			}
+		}
 		await waitFor(() => proxy.accepted() >= 3);
 		await assertServedByPeerOnly(nodeA, 1);
 
@@ -1913,51 +1928,44 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 	it('retries a multi-node start on EADDRINUSE, stopping partially started nodes and releasing probes', async (t) => {
 		const blocker = await reservePort();
 		t.after(blocker.release);
+		const stopMock = t.mock.method(SymphonyProxy.prototype, 'stop');
 
 		let attempts = 0;
-		let abandonedPublicPort = 0;
-		let attempt1Released = false;
-		const [nodeA, nodeB] = await startNodes(
+		let attempt1Pairs: NodePorts[] = [];
+		let stopsBeforeAttempt2 = -1;
+		const [nodeA, nodeB, nodeC] = await startNodes(
 			t,
-			2,
-			([a, b]) => [{ peers: [b.ingressPort] }, { peers: [a.ingressPort] }],
+			3,
+			([a, b, c]) => [
+				{ peers: [b.ingressPort, c.ingressPort] },
+				{ peers: [a.ingressPort] },
+				{ peers: [a.ingressPort] },
+			],
 			async (count) => {
 				attempts++;
+				if (attempts === 2) stopsBeforeAttempt2 = stopMock.mock.callCount();
 				const reserved = await reserveNodePorts(count);
 				if (attempts === 1) {
-					abandonedPublicPort = reserved.pairs[0].publicPort;
-					const origReleaseAll = reserved.releaseAll;
+					attempt1Pairs = reserved.pairs;
 					reserved.pairs[1].ingressPort = blocker.port;
-					return {
-						pairs: reserved.pairs,
-						releaseAll: async () => {
-							attempt1Released = true;
-							await origReleaseAll();
-						},
-					};
 				}
 				return reserved;
 			}
 		);
 
 		assert.equal(attempts, 2);
-		assert.equal(attempt1Released, true);
-		assert.notEqual(nodeA.publicPort, abandonedPublicPort);
+		assert.equal(stopsBeforeAttempt2, 1, 'partially started node from attempt 1 was stopped before retry');
+		assert.ok(
+			attempt1Pairs.every((pair) => !pair.listening),
+			'all probe sockets from attempt 1, including unreleased later nodes, were closed'
+		);
 		assert.notEqual(nodeB.ingressPort, blocker.port);
 
-		const refused = await new Promise<string | undefined>((resolve) => {
-			const socket = net.connect({ host: '127.0.0.1', port: abandonedPublicPort }, () => {
-				socket.destroy();
-				resolve(undefined);
-			});
-			socket.on('error', (err: NodeJS.ErrnoException) => resolve(err.code));
-		});
-		assert.equal(refused, 'ECONNREFUSED', 'partially started node from failed attempt was stopped');
-
-		const query = await connectRaw(nodeB.ingressPort);
+		const query = await connectRaw(nodeC.ingressPort);
 		const answer = readToEnd(query);
 		query.write(loadQuery([SNI]));
 		assert.equal(await answer, 'SYMPHONY-LOAD/1\n-\n');
+		assert.ok(nodeA.publicPort > 0);
 	});
 
 	it('does not swallow non-bind startup errors and releases all probe sockets', async (t) => {
@@ -1972,8 +1980,7 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 		);
 
 		let attempts = 0;
-		let released = false;
-		let probedPorts: number[] = [];
+		let reservedPairs: NodePorts[] = [];
 		await assert.rejects(
 			() =>
 				startNodes(
@@ -1983,31 +1990,17 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 					async (count) => {
 						attempts++;
 						const reserved = await reserveNodePorts(count);
-						probedPorts = [reserved.pairs[0].publicPort, reserved.pairs[0].ingressPort];
-						const origReleaseAll = reserved.releaseAll;
-						return {
-							pairs: reserved.pairs,
-							releaseAll: async () => {
-								released = true;
-								await origReleaseAll();
-							},
-						};
+						reservedPairs = reserved.pairs;
+						return reserved;
 					}
 				),
 			/not-a-cidr|cidr|trusted/i
 		);
 		assert.equal(attempts, 1);
-		assert.equal(released, true);
-		for (const port of probedPorts) {
-			const refused = await new Promise<string | undefined>((resolve) => {
-				const socket = net.connect({ host: '127.0.0.1', port }, () => {
-					socket.destroy();
-					resolve(undefined);
-				});
-				socket.on('error', (err: NodeJS.ErrnoException) => resolve(err.code));
-			});
-			assert.equal(refused, 'ECONNREFUSED', `probe socket on ${port} was released`);
-		}
+		assert.ok(
+			reservedPairs.every((pair) => !pair.listening),
+			'all probe sockets were closed on non-bind startup error'
+		);
 	});
 
 	it('gives up after MAX_BIND_ATTEMPTS when bind conflicts persist', async (t) => {
@@ -2015,7 +2008,7 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 		t.after(blocker.release);
 
 		let attempts = 0;
-		let releaseCount = 0;
+		const allPairs: NodePorts[] = [];
 		await assert.rejects(
 			() =>
 				startNodes(
@@ -2025,20 +2018,17 @@ describe('failover test harness port allocation', { timeout: SUITE_TIMEOUT_MS },
 					async (count) => {
 						attempts++;
 						const reserved = await reserveNodePorts(count);
-						const origReleaseAll = reserved.releaseAll;
+						allPairs.push(...reserved.pairs);
 						reserved.pairs[0].publicPort = blocker.port;
-						return {
-							pairs: reserved.pairs,
-							releaseAll: async () => {
-								releaseCount++;
-								await origReleaseAll();
-							},
-						};
+						return reserved;
 					}
 				),
 			(err: unknown) => isAddressInUseError(err)
 		);
 		assert.equal(attempts, MAX_BIND_ATTEMPTS);
-		assert.equal(releaseCount, MAX_BIND_ATTEMPTS);
+		assert.ok(
+			allPairs.every((pair) => !pair.listening),
+			'all probe sockets across every failed attempt were closed'
+		);
 	});
 });
